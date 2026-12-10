@@ -17,9 +17,15 @@ fn main() {
 		ui::bind(&app);
 		let tray = ui::install_tray(&app);
 		app.borrow_mut().tray = tray;
-		let frame = app.borrow().frame;
-		frame.show(true);
-		frame.centre();
-		app.borrow().sources_focus();
+		let arg_minimized = std::env::args().any(|arg| arg == "--minimized");
+		// A tray icon to come back by is required before staying hidden.
+		let minimized = (arg_minimized || app.borrow().wants_minimized())
+			&& app.borrow().tray.is_some();
+		if !minimized {
+			let frame = app.borrow().frame;
+			frame.show(true);
+			frame.centre();
+			app.borrow().sources_focus();
+		}
 	});
 }

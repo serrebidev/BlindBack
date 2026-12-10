@@ -20,7 +20,8 @@ const ICON_SVG: &[u8] = include_bytes!("../assets/blindback.svg");
 const HELP_TEXT: &str = "BlindBack copies the folders in the list to the destination folder, and keeps copying changes as they happen.\n\n\
 Tab moves through the controls. Alt+A adds a folder. Alt+R removes the selected folder. \
 Alt+B chooses the destination. Alt+S starts or pauses. Alt+H opens this help. Alt+X exits. \
-Closing the window hides it to the tray; watching continues. Use Exit in the tray menu, or the Exit button, to quit.\n\n\
+Closing the window hides it to the tray; watching continues. Use Exit in the tray menu, or the Exit button, to quit. \
+Alt+L starts BlindBack automatically at login. Alt+M makes it start minimized to the tray.\n\n\
 A delete or rename in a source folder does the same in the backup.";
 
 // --- Speech -------------------------------------------------------------
@@ -79,6 +80,8 @@ pub struct App {
 	start_button: Button,
 	help_button: Button,
 	exit_button: Button,
+	autostart_box: CheckBox,
+	minimized_box: CheckBox,
 	status: StaticText,
 	live: StaticText,
 	timer: Timer<Frame>,
@@ -94,7 +97,7 @@ pub struct App {
 pub fn build(report_rx: Receiver<Report>, report_tx: SyncSender<Report>) -> App {
 	let frame = Frame::builder()
 		.with_title(APP_NAME)
-		.with_size(Size::new(620, 420))
+		.with_size(Size::new(620, 460))
 		.build();
 	let panel = Panel::builder(&frame).build();
 
@@ -139,6 +142,16 @@ pub fn build(report_rx: Receiver<Report>, report_tx: SyncSender<Report>) -> App 
 	main_buttons.add(&help, 0, SizerFlag::All, 5);
 	main_buttons.add(&exit, 0, SizerFlag::All, 5);
 
+	let autostart_box = CheckBox::builder(&panel)
+		.with_label("Start automatically at &login")
+		.build();
+	let minimized_box = CheckBox::builder(&panel)
+		.with_label("Start &minimized to the tray")
+		.build();
+	let startup_row = BoxSizer::builder(Orientation::Horizontal).build();
+	startup_row.add(&autostart_box, 0, SizerFlag::All, 5);
+	startup_row.add(&minimized_box, 0, SizerFlag::All, 5);
+
 	let sizer = BoxSizer::builder(Orientation::Vertical).build();
 	sizer.add(&sources_label, 0, SizerFlag::Left | SizerFlag::Right | SizerFlag::Top, 5);
 	sizer.add(&sources, 1, SizerFlag::Expand | SizerFlag::All, 5);
@@ -146,6 +159,7 @@ pub fn build(report_rx: Receiver<Report>, report_tx: SyncSender<Report>) -> App 
 	sizer.add(&dest_label, 0, SizerFlag::Left | SizerFlag::Right | SizerFlag::Top, 5);
 	sizer.add_sizer(&dest_row, 0, SizerFlag::Expand | SizerFlag::All, 5);
 	sizer.add_sizer(&main_buttons, 0, SizerFlag::All, 5);
+	sizer.add_sizer(&startup_row, 0, SizerFlag::All, 5);
 	sizer.add(&status, 0, SizerFlag::Expand | SizerFlag::All, 5);
 	panel.set_sizer(sizer, true);
 	frame.layout();
@@ -153,6 +167,8 @@ pub fn build(report_rx: Receiver<Report>, report_tx: SyncSender<Report>) -> App 
 
 	let config_file = config_path();
 	let config = Config::load(&config_file);
+	autostart_box.set_value(config.autostart);
+	minimized_box.set_value(config.start_minimized);
 	let timer = Timer::new(&frame);
 
 	let app = App {
@@ -165,6 +181,8 @@ pub fn build(report_rx: Receiver<Report>, report_tx: SyncSender<Report>) -> App 
 		start_button,
 		help_button: help,
 		exit_button: exit,
+		autostart_box,
+		minimized_box,
 		status,
 		live,
 		timer,
@@ -343,6 +361,56 @@ impl App {
 		}
 	}
 
+	/// True when the window should stay hidden in the tray at launch.
+	pub fn wants_minimized(&self) -> bool {
+		self.config.start_minimized
+	}
+
+	fn set_autostart(&mut self, on: bool) {
+		self.config.autostart = on;
+		match apply_autostart(&self.config) {
+			Ok(()) => {
+				self.save();
+				self.say_status(
+					if on {
+						"BlindBack will start automatically at login."
+					} else {
+						"BlindBack will no longer start automatically at login."
+					},
+					Priority::Low,
+				);
+			}
+			Err(e) => {
+				self.config.autostart = !on;
+				self.autostart_box.set_value(!on);
+				self.say_status(&format!("Could not change automatic startup: {e}"), Priority::High);
+			}
+		}
+	}
+
+	fn set_start_minimized(&mut self, on: bool) {
+		self.config.start_minimized = on;
+		// The login entry carries --minimized, so refreshing it makes the
+		// next login use the new choice.
+		if self.config.autostart
+			&& let Err(e) = apply_autostart(&self.config)
+		{
+			self.config.start_minimized = !on;
+			self.minimized_box.set_value(!on);
+			self.say_status(&format!("Could not change automatic startup: {e}"), Priority::High);
+			return;
+		}
+		self.save();
+		self.say_status(
+			if on {
+				"BlindBack will start minimized to the tray from now on."
+			} else {
+				"BlindBack will show its window at startup from now on."
+			},
+			Priority::Low,
+		);
+	}
+
 	fn exit(&mut self) {
 		self.exiting = true;
 		self.watch = None;
@@ -353,6 +421,29 @@ impl App {
 		let frame = self.frame;
 		frame.close(true);
 	}
+}
+
+/// Register or remove the start-at-login entry for this executable.
+/// The entry launches with --minimized when start-to-tray is on.
+fn apply_autostart(config: &Config) -> Result<(), String> {
+	let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+	let args: &[&str] = if config.start_minimized {
+		&["--minimized"]
+	} else {
+		&[]
+	};
+	let auto = auto_launch::AutoLaunchBuilder::new()
+		.set_app_name(APP_NAME)
+		.set_app_path(exe.to_string_lossy().as_ref())
+		.set_args(args)
+		.build()
+		.map_err(|e| e.to_string())?;
+	if config.autostart {
+		auto.enable()
+	} else {
+		auto.disable()
+	}
+	.map_err(|e| e.to_string())
 }
 
 fn choose_folder(frame: &Frame, title: &str) -> Option<String> {
@@ -507,6 +598,20 @@ pub fn bind(app: &Rc<RefCell<App>>) {
 		let a = app.clone();
 		app.borrow().exit_button.on_click(move |_| {
 			a.borrow_mut().exit();
+		});
+	}
+	{
+		let a = app.clone();
+		app.borrow().autostart_box.on_click(move |_| {
+			let on = a.borrow().autostart_box.get_value();
+			a.borrow_mut().set_autostart(on);
+		});
+	}
+	{
+		let a = app.clone();
+		app.borrow().minimized_box.on_click(move |_| {
+			let on = a.borrow().minimized_box.get_value();
+			a.borrow_mut().set_start_minimized(on);
 		});
 	}
 

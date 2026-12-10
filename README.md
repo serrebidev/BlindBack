@@ -18,6 +18,7 @@ More serrebi projects: [projects.serrebiradio.com](https://projects.serrebiradio
 - Two sources with the same folder name get a numeric suffix instead of overwriting each other.
 - Refuses a destination inside a source folder, because the backup would end up copying itself.
 - Closing the window hides BlindBack to the tray and watching continues. The tray menu opens the window, pauses or resumes backup, and exits.
+- Optionally starts automatically when you log in, and stays minimized in the tray if you tick that box too.
 - Speaks only real events through NVDA: backup started, paused, first copy finished, and errors. No continuous status chatter while it works.
 - Costs almost nothing in the background while nothing changes. Copying happens on a worker thread, so the window stays responsive during a large first copy.
 - Native controls with a label before every control, logical Tab order, and Alt mnemonics on every button. Standard Windows folder dialogs for Add and Browse.
@@ -35,6 +36,8 @@ Press **Alt+H** (or the Help button) for the keyboard commands. The list is shor
 - Alt+S: start or pause backup
 - Alt+H: help
 - Alt+X: exit
+- Alt+L: start automatically at login (checkbox)
+- Alt+M: start minimized to the tray (checkbox)
 
 ## Download and install
 

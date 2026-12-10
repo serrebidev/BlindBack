@@ -10,6 +10,12 @@ pub struct Config {
 	pub destination: PathBuf,
 	#[serde(default)]
 	pub sources: Vec<PathBuf>,
+	/// Start BlindBack automatically at login.
+	#[serde(default)]
+	pub autostart: bool,
+	/// Start with the window hidden in the tray.
+	#[serde(default)]
+	pub start_minimized: bool,
 }
 
 impl Config {
@@ -80,6 +86,8 @@ mod tests {
 		let cfg = Config {
 			destination: PathBuf::from("D:\\Backup"),
 			sources: vec![PathBuf::from("C:\\Docs"), PathBuf::from("C:\\Pics")],
+			autostart: true,
+			start_minimized: true,
 		};
 		cfg.save(&path).expect("save");
 		assert_eq!(Config::load(&path), cfg);

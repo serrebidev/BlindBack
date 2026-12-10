@@ -1,0 +1,560 @@
+//! The window and tray. Native wx controls only; every control gets a
+//! StaticText label created just before it, which wxMSW reads as its name.
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::mpsc::{Receiver, SyncSender};
+use std::time::{Duration, Instant};
+
+use live_region::Priority;
+use wxdragon::prelude::*;
+
+use crate::config::{Config, config_path};
+use crate::engine;
+use crate::watch::{Report, WatchHandle};
+
+const APP_NAME: &str = "BlindBack";
+const POLL_MS: i32 = 250;
+const ICON_SVG: &[u8] = include_bytes!("../assets/blindback.svg");
+const HELP_TEXT: &str = "BlindBack copies the folders in the list to the destination folder, and keeps copying changes as they happen.\n\n\
+Tab moves through the controls. Alt+A adds a folder. Alt+R removes the selected folder. \
+Alt+B chooses the destination. Alt+S starts or pauses. Alt+H opens this help. Alt+X exits. \
+Closing the window hides it to the tray; watching continues. Use Exit in the tray menu, or the Exit button, to quit.\n\n\
+A delete or rename in a source folder does the same in the backup.";
+
+// --- Speech -------------------------------------------------------------
+// Messages wait 500 ms after focus returns from a menu, so NVDA's focus
+// reading does not cancel them (the BlindRadio speech pattern, trimmed).
+
+const FOCUS_SETTLES: Duration = Duration::from_millis(500);
+
+#[derive(Default)]
+struct Hold {
+	until: Option<Instant>,
+	held: Vec<(String, Priority)>,
+}
+
+impl Hold {
+	fn focus_returning(&mut self) {
+		self.until = Some(Instant::now() + FOCUS_SETTLES);
+	}
+	fn keep(&mut self, text: &str, priority: Priority) -> bool {
+		let now = Instant::now();
+		if self.until.is_some_and(|until| now >= until) {
+			self.focus_returning();
+		}
+		let wait = self.until.is_some() || !self.held.is_empty();
+		if wait {
+			self.held.push((text.to_owned(), priority));
+		}
+		wait
+	}
+	fn due(&mut self) -> Vec<(String, Priority)> {
+		if self.until.is_some_and(|until| Instant::now() < until) {
+			return Vec::new();
+		}
+		self.until = None;
+		std::mem::take(&mut self.held)
+	}
+}
+
+thread_local! {
+	static HOLD: RefCell<Hold> = RefCell::default();
+}
+
+fn focus_returning() {
+	HOLD.with_borrow_mut(|h| h.focus_returning());
+}
+
+// --- App -----------------------------------------------------------------
+
+pub struct App {
+	pub frame: Frame,
+	sources: ListBox,
+	add_button: Button,
+	remove_button: Button,
+	dest_edit: TextCtrl,
+	browse_button: Button,
+	start_button: Button,
+	help_button: Button,
+	exit_button: Button,
+	status: StaticText,
+	live: StaticText,
+	timer: Timer<Frame>,
+	pub tray: Option<Tray>,
+	config: Config,
+	config_file: PathBuf,
+	report_rx: Receiver<Report>,
+	report_tx: SyncSender<Report>,
+	watch: Option<WatchHandle>,
+	exiting: bool,
+}
+
+pub fn build(report_rx: Receiver<Report>, report_tx: SyncSender<Report>) -> App {
+	let frame = Frame::builder()
+		.with_title(APP_NAME)
+		.with_size(Size::new(620, 420))
+		.build();
+	let panel = Panel::builder(&frame).build();
+
+	let sources_label = StaticText::builder(&panel)
+		.with_label("Folders to &back up")
+		.build();
+	let sources = ListBox::builder(&panel).build();
+	let add = Button::builder(&panel).with_label("&Add folder...").build();
+	let remove = Button::builder(&panel)
+		.with_label("&Remove folder")
+		.build();
+
+	let dest_label = StaticText::builder(&panel)
+		.with_label("&Destination folder")
+		.build();
+	let dest_edit = TextCtrl::builder(&panel).build();
+	let browse = Button::builder(&panel)
+		.with_label("&Browse...")
+		.build();
+
+	let start_button = Button::builder(&panel)
+		.with_label("&Start backup")
+		.build();
+	let help = Button::builder(&panel).with_label("&Help").build();
+	let exit = Button::builder(&panel).with_label("E&xit").build();
+	let status = StaticText::builder(&panel)
+		.with_label("Choose folders and a destination, then Start backup.")
+		.build();
+	let live = StaticText::builder(&panel).with_label("").build();
+	live_region::set_live_region(&frame);
+
+	let buttons = BoxSizer::builder(Orientation::Horizontal).build();
+	buttons.add(&add, 0, SizerFlag::All, 5);
+	buttons.add(&remove, 0, SizerFlag::All, 5);
+
+	let dest_row = BoxSizer::builder(Orientation::Horizontal).build();
+	dest_row.add(&dest_edit, 1, SizerFlag::Expand | SizerFlag::All, 5);
+	dest_row.add(&browse, 0, SizerFlag::All, 5);
+
+	let main_buttons = BoxSizer::builder(Orientation::Horizontal).build();
+	main_buttons.add(&start_button, 0, SizerFlag::All, 5);
+	main_buttons.add(&help, 0, SizerFlag::All, 5);
+	main_buttons.add(&exit, 0, SizerFlag::All, 5);
+
+	let sizer = BoxSizer::builder(Orientation::Vertical).build();
+	sizer.add(&sources_label, 0, SizerFlag::Left | SizerFlag::Right | SizerFlag::Top, 5);
+	sizer.add(&sources, 1, SizerFlag::Expand | SizerFlag::All, 5);
+	sizer.add_sizer(&buttons, 0, SizerFlag::Left | SizerFlag::Bottom, 5);
+	sizer.add(&dest_label, 0, SizerFlag::Left | SizerFlag::Right | SizerFlag::Top, 5);
+	sizer.add_sizer(&dest_row, 0, SizerFlag::Expand | SizerFlag::All, 5);
+	sizer.add_sizer(&main_buttons, 0, SizerFlag::All, 5);
+	sizer.add(&status, 0, SizerFlag::Expand | SizerFlag::All, 5);
+	panel.set_sizer(sizer, true);
+	frame.layout();
+	panel.layout();
+
+	let config_file = config_path();
+	let config = Config::load(&config_file);
+	let timer = Timer::new(&frame);
+
+	let app = App {
+		frame,
+		sources,
+		add_button: add,
+		remove_button: remove,
+		dest_edit,
+		browse_button: browse,
+		start_button,
+		help_button: help,
+		exit_button: exit,
+		status,
+		live,
+		timer,
+		tray: None,
+		config,
+		config_file,
+		report_rx,
+		report_tx,
+		watch: None,
+		exiting: false,
+	};
+	app.refresh_lists();
+	app
+}
+
+impl App {
+	fn watcher_running(&self) -> bool {
+		self.watch.is_some()
+	}
+
+	/// First focus lands on the folder list, the control the app is about.
+	pub fn sources_focus(&self) {
+		self.sources.set_focus();
+	}
+
+	fn refresh_lists(&self) {
+		self.sources.clear();
+		for source in &self.config.sources {
+			// '&' reads as a mnemonic escape in list text; show it doubled.
+			self.sources.append(&source.display().to_string().replace('&', "&&"));
+		}
+		self.dest_edit
+			.set_value(&self.config.destination.display().to_string());
+	}
+
+	fn save(&self) {
+		if let Err(e) = self.config.save(&self.config_file) {
+			self.set_status(&e);
+			self.say(&e, Priority::High);
+		}
+	}
+
+	fn set_status(&self, text: &str) {
+		self.status.set_label(text);
+	}
+
+	fn say(&self, text: &str, priority: Priority) {
+		if !HOLD.with_borrow_mut(|h| h.keep(text, priority)) {
+			live_region::announce_with_priority(self.live, text, priority);
+		}
+	}
+
+	fn flush_speech(&self) {
+		for (text, priority) in HOLD.with_borrow_mut(|h| h.due()) {
+			live_region::announce_with_priority(self.live, &text, priority);
+		}
+	}
+
+	fn say_status(&self, text: &str, priority: Priority) {
+		self.set_status(text);
+		self.say(text, priority);
+	}
+
+	/// After Add, Remove or Browse while watching: restart the worker with
+	/// the new settings. The restart sync is incremental, so it is cheap.
+	fn restart_if_running(&mut self) {
+		if self.watch.is_some() {
+			self.watch = None;
+			match self.begin_watch() {
+				Ok(()) => {}
+				Err(e) => self.say_status(&e, Priority::High),
+			}
+		}
+	}
+
+	fn begin_watch(&mut self) -> Result<(), String> {
+		engine::check_layout(&self.config.destination, &self.config.sources)?;
+		let handle = crate::watch::start(self.config.clone(), self.report_tx.clone());
+		self.watch = Some(handle);
+		self.start_button.set_label("&Pause backup");
+		self.set_status("Backup started. Copying folders, then watching for changes.");
+		self.say("Backup started.", Priority::Low);
+		if let Some(tray) = &self.tray {
+			tray.rebuild(self);
+		}
+		Ok(())
+	}
+
+	fn toggle_watch(&mut self) {
+		if self.watch.is_some() {
+			self.watch = None;
+			self.start_button.set_label("&Start backup");
+			self.say_status("Backup paused.", Priority::Low);
+			if let Some(tray) = &self.tray {
+				tray.rebuild(self);
+			}
+			return;
+		}
+		if self.config.sources.is_empty() {
+			self.say_status("Add at least one folder to back up.", Priority::High);
+			return;
+		}
+		if self.config.destination.as_os_str().is_empty() {
+			self.say_status("Choose a destination folder first.", Priority::High);
+			return;
+		}
+		if let Err(e) = self.begin_watch() {
+			self.say_status(&e, Priority::High);
+		}
+	}
+
+	fn add_folder(&mut self, frame: Frame) {
+		let Some(path) = choose_folder(&frame, "Choose a folder to back up") else {
+			return;
+		};
+		let path = PathBuf::from(path);
+		if self.config.sources.contains(&path) {
+			self.say_status("That folder is already in the list.", Priority::High);
+			return;
+		}
+		let mut trial = self.config.sources.clone();
+		trial.push(path.clone());
+		if !self.config.destination.as_os_str().is_empty()
+			&& let Err(e) = engine::check_layout(&self.config.destination, &trial)
+		{
+			self.say_status(&e, Priority::High);
+			return;
+		}
+		self.config.sources.push(path.clone());
+		self.refresh_lists();
+		self.save();
+		self.restart_if_running();
+		self.say_status(&format!("Added {}.", path.display()), Priority::Low);
+	}
+
+	fn remove_folder(&mut self) {
+		let Some(index) = self.sources.get_selection() else {
+			self.say_status("Select a folder in the list first.", Priority::High);
+			return;
+		};
+		let index = index as usize;
+		if index >= self.config.sources.len() {
+			return;
+		}
+		let gone = self.config.sources.remove(index);
+		self.refresh_lists();
+		self.save();
+		self.restart_if_running();
+		self.say_status(&format!("Removed {}.", gone.display()), Priority::Low);
+	}
+
+	fn browse_destination(&mut self, frame: Frame) {
+		let Some(path) = choose_folder(&frame, "Choose the destination folder") else {
+			return;
+		};
+		let path = PathBuf::from(path);
+		if let Err(e) = engine::check_layout(&path, &self.config.sources) {
+			self.say_status(&e, Priority::High);
+			return;
+		}
+		self.config.destination = path.clone();
+		self.refresh_lists();
+		self.save();
+		self.restart_if_running();
+		self.say_status(&format!("Destination set to {}.", path.display()), Priority::Low);
+	}
+
+	/// Timer work: drain worker reports, say what was held for focus.
+	fn poll(&mut self) {
+		self.flush_speech();
+		while let Ok(report) = self.report_rx.try_recv() {
+			match report {
+				Report::Said(text) => self.say_status(&text, Priority::Low),
+				Report::Error(text) => self.say_status(&text, Priority::High),
+			}
+		}
+	}
+
+	fn exit(&mut self) {
+		self.exiting = true;
+		self.watch = None;
+		self.save();
+		if let Some(tray) = &self.tray {
+			tray.icon.remove_icon();
+		}
+		let frame = self.frame;
+		frame.close(true);
+	}
+}
+
+fn choose_folder(frame: &Frame, title: &str) -> Option<String> {
+	let dialog = DirDialog::builder(frame, title, "")
+		.with_style(DirDialogStyle::Default.bits() | DirDialogStyle::MustExist.bits())
+		.build();
+	if dialog.show_modal() != ID_OK {
+		return None;
+	}
+	dialog.get_path().filter(|p| !p.is_empty())
+}
+
+// --- Tray ----------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrayAction {
+	Open,
+	Toggle,
+	Exit,
+}
+
+pub struct Tray {
+	icon: TaskBarIcon,
+	// Kept alive here; wx holds the pointer and replaces it on rebuild.
+	#[allow(dead_code)]
+	menu: RefCell<Menu>,
+	ids: Rc<RefCell<Vec<(Id, TrayAction)>>>,
+}
+
+impl Tray {
+	fn rebuild(&self, app: &App) {
+		let mut ids = self.ids.borrow_mut();
+		ids.clear();
+		let menu = Menu::builder().build();
+		let mut add_item = |label: &str, action: TrayAction, sep_before: bool| {
+			if sep_before {
+				menu.append_separator();
+			}
+			let id = ID_HIGHEST + 7000 + ids.len() as Id;
+			ids.push((id, action));
+			menu.append(id, label, "", ItemKind::Normal);
+		};
+		add_item("&Open BlindBack", TrayAction::Open, false);
+		if app.watcher_running() {
+			add_item("&Pause backup", TrayAction::Toggle, false);
+		} else {
+			add_item("&Start backup", TrayAction::Toggle, false);
+		}
+		add_item("E&xit", TrayAction::Exit, true);
+		drop(ids);
+		let mut menu = menu;
+		self.icon.set_popup_menu(&mut menu);
+		*self.menu.borrow_mut() = menu;
+	}
+}
+
+fn raise(app: &Rc<RefCell<App>>) {
+	let a = app.borrow();
+	a.frame.show(true);
+	a.frame.raise();
+	a.frame.set_focus();
+}
+
+pub fn install_tray(app: &Rc<RefCell<App>>) -> Option<Tray> {
+	let bundle = BitmapBundle::from_svg_data(ICON_SVG, Size::new(16, 16))?;
+	let icon = TaskBarIcon::builder()
+		.with_icon_bundle(bundle)
+		.with_tooltip(APP_NAME)
+		.build();
+	let ids: Rc<RefCell<Vec<(Id, TrayAction)>>> = Rc::new(RefCell::new(Vec::new()));
+	let tray = Tray {
+		icon,
+		menu: RefCell::new(Menu::builder().build()),
+		ids: ids.clone(),
+	};
+	tray.rebuild(&app.borrow());
+
+	#[cfg(target_os = "windows")]
+	{
+		let a = app.clone();
+		tray.icon.on_left_up(move |_| raise(&a));
+		let a = app.clone();
+		tray.icon.on_left_double_click(move |_| raise(&a));
+	}
+	{
+		let (a, ids) = (app.clone(), ids.clone());
+		tray.icon.on_menu(move |e| {
+			focus_returning();
+			let id = e.get_id();
+			let action = ids
+				.borrow()
+				.iter()
+				.find(|(known, _)| *known == id)
+				.map(|(_, action)| *action);
+			let Some(action) = action else { return };
+			match action {
+				TrayAction::Open => raise(&a),
+				TrayAction::Toggle => a.borrow_mut().toggle_watch(),
+				TrayAction::Exit => a.borrow_mut().exit(),
+			}
+		});
+	}
+	Some(tray)
+}
+
+// --- Binding -------------------------------------------------------------
+
+pub fn bind(app: &Rc<RefCell<App>>) {
+	{
+		let a = app.clone();
+		app.borrow().add_button.on_click(move |_| {
+			let frame = a.borrow().frame;
+			a.borrow_mut().add_folder(frame);
+		});
+	}
+	{
+		let a = app.clone();
+		app.borrow().remove_button.on_click(move |_| {
+			a.borrow_mut().remove_folder();
+		});
+	}
+	{
+		let a = app.clone();
+		app.borrow().browse_button.on_click(move |_| {
+			let frame = a.borrow().frame;
+			a.borrow_mut().browse_destination(frame);
+		});
+	}
+	{
+		let a = app.clone();
+		app.borrow().start_button.on_click(move |_| {
+			a.borrow_mut().toggle_watch();
+		});
+	}
+	{
+		let a = app.clone();
+		app.borrow().help_button.on_click(move |_| {
+			let frame = a.borrow().frame;
+			MessageDialog::builder(&frame, HELP_TEXT, "BlindBack help")
+				.build()
+				.show_modal();
+			focus_returning();
+			let _ = &a;
+		});
+	}
+	{
+		let a = app.clone();
+		app.borrow().exit_button.on_click(move |_| {
+			a.borrow_mut().exit();
+		});
+	}
+
+	{
+		app.borrow().frame.on_activate(move |e| {
+			let WindowEventData::Activate(data) = e else {
+				return;
+			};
+			if data.is_active() {
+				focus_returning();
+			}
+		});
+	}
+
+	{
+		let a = app.clone();
+		app.borrow().frame.on_close(move |e| {
+			let WindowEventData::General(e) = e else {
+				return;
+			};
+			// Explicit Exit already set the flag and stopped the worker.
+			if a.borrow().exiting {
+				e.skip(true);
+				return;
+			}
+			// Hide to the tray when there is a tray icon to come back by.
+			// Otherwise close and stop the worker with the window.
+			let mut app = a.borrow_mut();
+			if app.tray.is_some() {
+				e.veto();
+				e.skip(false);
+				app.frame.hide();
+				app.say_status(
+					"BlindBack hid to the tray. Use Exit there to quit.",
+					Priority::Low,
+				);
+			} else {
+				app.watch = None;
+				e.skip(true);
+			}
+		});
+	}
+
+	{
+		let a = app.clone();
+		let borrowed = app.borrow();
+		let timer = &borrowed.timer;
+		timer.on_tick(move |_| {
+			// A modal folder dialog holds the app; stand down until it closes.
+			if let Ok(mut app) = a.try_borrow_mut() {
+				app.poll();
+			}
+		});
+		timer.start(POLL_MS, false);
+	}
+}

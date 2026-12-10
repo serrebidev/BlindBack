@@ -602,16 +602,14 @@ pub fn bind(app: &Rc<RefCell<App>>) {
 	}
 	{
 		let a = app.clone();
-		app.borrow().autostart_box.on_click(move |_| {
-			let on = a.borrow().autostart_box.get_value();
-			a.borrow_mut().set_autostart(on);
+		app.borrow().autostart_box.on_toggled(move |e| {
+			a.borrow_mut().set_autostart(e.is_checked());
 		});
 	}
 	{
 		let a = app.clone();
-		app.borrow().minimized_box.on_click(move |_| {
-			let on = a.borrow().minimized_box.get_value();
-			a.borrow_mut().set_start_minimized(on);
+		app.borrow().minimized_box.on_toggled(move |e| {
+			a.borrow_mut().set_start_minimized(e.is_checked());
 		});
 	}
 

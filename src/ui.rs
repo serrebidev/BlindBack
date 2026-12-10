@@ -437,6 +437,11 @@ pub fn install_tray(app: &Rc<RefCell<App>>) -> Option<Tray> {
 		let a = app.clone();
 		tray.icon.on_left_double_click(move |_| raise(&a));
 	}
+	#[cfg(target_os = "linux")]
+	{
+		let a = app.clone();
+		tray.icon.on_left_down(move |_| raise(&a));
+	}
 	{
 		let (a, ids) = (app.clone(), ids.clone());
 		tray.icon.on_menu(move |e| {

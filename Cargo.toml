@@ -8,7 +8,7 @@ description = "Accessible immediate folder backup to one destination"
 [dependencies]
 # crates.io upstream: the trypsynth fork is behind (see wxdragon-notes).
 # default-features off so wx asserts stay out of release builds (BlindRadio rule).
-wxdragon = { version = "*", default-features = false, features = ["wx-extra-image-formats", "wx-regex"] }
+wxdragon = { version = "*", default-features = false, features = ["wx-extra-image-formats", "wx-regex", "appindicator"] }
 live-region = { git = "https://github.com/trypsynth/live-region", version = "0.3.3" }
 notify = "*"
 serde = { version = "*", features = ["derive"] }

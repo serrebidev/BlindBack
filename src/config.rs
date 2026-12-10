@@ -37,14 +37,33 @@ fn fs_read(path: &std::path::Path) -> Option<String> {
 	std::fs::read_to_string(path).ok()
 }
 
-/// %APPDATA%\BlindBack\config.json, falling back to the working folder.
+/// Per-OS config location:
+/// Windows %APPDATA%\BlindBack, macOS ~/Library/Application Support/BlindBack,
+/// Linux $XDG_CONFIG_HOME/blindback or ~/.config/blindback.
 pub fn config_path() -> PathBuf {
-	match std::env::var_os("APPDATA") {
-		Some(appdata) if !appdata.is_empty() => {
-			PathBuf::from(appdata).join("BlindBack").join("config.json")
+	#[cfg(windows)]
+	{
+		if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+			return PathBuf::from(appdata).join("BlindBack").join("config.json");
 		}
-		_ => PathBuf::from("blindback-config.json"),
 	}
+	#[cfg(target_os = "macos")]
+	{
+		if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+			return PathBuf::from(home)
+				.join("Library/Application Support/BlindBack/config.json");
+		}
+	}
+	#[cfg(not(any(windows, target_os = "macos")))]
+	{
+		if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+			return PathBuf::from(xdg).join("blindback/config.json");
+		}
+		if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+			return PathBuf::from(home).join(".config/blindback/config.json");
+		}
+	}
+	PathBuf::from("blindback-config.json")
 }
 
 #[cfg(test)]

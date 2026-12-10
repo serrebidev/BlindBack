@@ -1,0 +1,152 @@
+name: Release
+
+# The one release path. Dispatch with a version whose `## <version>` section is already
+# in CHANGELOG.md and whose value matches Cargo.toml. Windows portable zip only for now;
+# macOS and Linux are source builds (see README).
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, such as 0.1.0"
+        required: true
+        type: string
+      dry_run:
+        description: Build only; publish nothing
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: cloud-release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: Windows assets
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Check the version matches Cargo.toml
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          $cargo = Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1
+          $found = $cargo.Matches[0].Groups[1].Value
+          if ($found -ne $env:VERSION) { throw "Cargo.toml is $found, input is $env:VERSION" }
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Make sure LLVM (libclang) and ninja are available
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "C:\Program Files\LLVM\bin\libclang.dll") -or -not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install llvm ninja -y --no-progress
+          }
+
+      - name: Build and package
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
+          LIBCLANG_PATH: C:\Program Files\LLVM\bin
+        run: |
+          cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+          $stage = "target\dist\BlindBack-v$env:VERSION-windows"
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          Copy-Item target\release\blindback.exe $stage
+          Copy-Item LICENSE, README.md $stage
+          foreach ($dll in @("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll")) {
+            if (Test-Path "C:\Windows\System32\$dll") { Copy-Item "C:\Windows\System32\$dll" $stage }
+          }
+          New-Item -ItemType Directory -Force target\dist | Out-Null
+          Compress-Archive -Path "$stage\*" -DestinationPath "target\dist\BlindBack-v$env:VERSION-windows.zip"
+
+      - name: Upload package
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: BlindBack-windows
+          path: target/dist/BlindBack-v*-windows.zip
+
+  publish:
+    name: Tag and publish
+    needs: windows
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: BlindBack-windows
+          path: dist
+
+      - name: Tag (if missing) and publish on GitHub and Forgejo
+        env:
+          VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+          FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          python3 - "$VERSION" <<'PY'
+          import os, sys
+          head = f"## {sys.argv[1]}"
+          notes, inside = [], False
+          for line in open("CHANGELOG.md").read().splitlines():
+              if line.startswith("## "):
+                  inside = line.strip() == head
+                  if inside:
+                      continue
+                  if notes:
+                      break
+              if inside:
+                  notes.append(line)
+          notes = "\n".join(notes).strip()
+          if not notes:
+              sys.exit(f"no {head} section in CHANGELOG.md")
+          open(os.path.join(os.environ["RUNNER_TEMP"], "notes.md"), "w").write(notes + "\n")
+          PY
+          # Tag on both hosts if the tag does not exist yet.
+          if ! git rev-parse "$tag" >/dev/null 2>&1; then git tag "$tag"; fi
+          git push "https://github.com/$GITHUB_REPOSITORY.git" "$tag"
+          git push "https://x-access-token:$FORGEJO_TOKEN@git.serrebiradio.com/serrebi/BlindBack.git" "$tag"
+          # GitHub release.
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/*.zip --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$tag" dist/*.zip --repo "$GITHUB_REPOSITORY" \
+              --title "BlindBack $VERSION" --notes-file "$RUNNER_TEMP/notes.md"
+          fi
+          # Forgejo release: draft first, attach files, then publish.
+          api="https://git.serrebiradio.com/api/v1/repos/serrebi/BlindBack"
+          h="Authorization: token $FORGEJO_TOKEN"
+          existing="$(curl -sf -H "$h" "$api/releases/tags/$tag" || true)"
+          if [ -n "$existing" ]; then
+            id="$(jq -r .id <<<"$existing")"
+          else
+            id="$(jq -n --arg tag "$tag" --arg name "BlindBack $VERSION" --rawfile body "$RUNNER_TEMP/notes.md" \
+              '{tag_name: $tag, name: $name, body: $body, draft: true}' |
+              curl -sSf -H "$h" -H 'Content-Type: application/json' -d @- "$api/releases" | jq -r .id)"
+          fi
+          for file in dist/*.zip; do
+            name="$(basename "$file")"
+            old="$(curl -sf -H "$h" "$api/releases/$id/assets" | jq -r --arg n "$name" '.[] | select(.name == $n) | .id')"
+            [ -z "$old" ] || curl -sf -X DELETE -H "$h" "$api/releases/$id/assets/$old"
+            curl -sf -o /dev/null -H "$h" -F "attachment=@$file" \
+              --write-out "$name: %{size_upload} bytes (HTTP %{http_code})\n" \
+              "$api/releases/$id/assets?name=$name"
+          done
+          jq -n '{draft: false}' | curl -sSf -X PATCH -H "$h" -H 'Content-Type: application/json' -d @- "$api/releases/$id" >/dev/null
+          echo "Published $tag on GitHub and Forgejo"

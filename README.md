@@ -20,6 +20,15 @@ machine, use the script that builds inside vcvars64 with a trimmed PATH:
 
 The release binary lands at `target\release\blindback.exe`.
 
+macOS (Apple silicon): install cmake, ninja, and pkg-config with Homebrew.
+Point LIBCLANG_PATH at the Xcode command line tools lib directory. Then
+`cargo build --release` produces `target/release/blindback`.
+
+Linux: install a C++ toolchain, cmake, ninja, clang with libclang,
+pkg-config, and the GTK 3 development package. Debian also needs
+libasound2-dev and libssl-dev. Fedora names them alsa-lib-devel and
+openssl-devel. Then `cargo build --release`.
+
 ## Settings
 
 Settings live in `%APPDATA%\BlindBack\config.json` and are plain text. You can

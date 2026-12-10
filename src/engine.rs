@@ -317,9 +317,9 @@ mod tests {
 
 	#[test]
 	fn same_name_sources_get_suffix_and_layout_is_checked() {
-		let dest = PathBuf::from("D:\\Backup");
-		let one = PathBuf::from("C:\\one\\Docs");
-		let two = PathBuf::from("C:\\two\\Docs");
+		let dest = PathBuf::from("Backup");
+		let one = PathBuf::from("one").join("Docs");
+		let two = PathBuf::from("two").join("Docs");
 		let sources = vec![one.clone(), two.clone()];
 		assert_eq!(dest_root(&dest, &one, &sources), dest.join("Docs"));
 		assert_eq!(dest_root(&dest, &two, &sources), dest.join("Docs (2)"));

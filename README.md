@@ -45,9 +45,11 @@ Grab the latest build from the [Releases page](https://git.serrebiradio.com/serr
 1. Download `BlindBack-vX.Y.Z-windows.zip`.
 2. Extract it anywhere and run `blindback.exe` — no installation required.
 
-Settings live in `%APPDATA%\BlindBack\config.json`. On macOS they are in `~/Library/Application Support/BlindBack/config.json`, and on Linux in `$XDG_CONFIG_HOME/blindback/config.json` or `~/.config/blindback/config.json`. They are plain text, so you can read or fix them in any editor.
+**macOS (Apple silicon) and Linux**
 
-macOS and Linux builds are source builds for now; see Building below.
+Download `BlindBack-vX.Y.Z-macos.zip` or `BlindBack-vX.Y.Z-linux.tar.gz` from the same release, extract it anywhere, and run `blindback` from the extracted folder.
+
+Settings live in `%APPDATA%\BlindBack\config.json`. On macOS they are in `~/Library/Application Support/BlindBack/config.json`, and on Linux in `$XDG_CONFIG_HOME/blindback/config.json` or `~/.config/blindback/config.json`. They are plain text, so you can read or fix them in any editor.
 
 ## Privacy policy
 

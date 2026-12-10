@@ -49,16 +49,43 @@ pub fn is_inside(inner: &Path, outer: &Path) -> bool {
 	inner.starts_with(&outer)
 }
 
+fn strip_verbatim(path: PathBuf) -> PathBuf {
+	// Windows canonical paths carry a verbatim prefix that a plain
+	// absolute path does not; strip it so prefixes compare equal.
+	let text = path.to_string_lossy();
+	let stripped = text
+		.strip_prefix(r"\\?\UNC\")
+		.map(|rest| format!(r"\\{rest}"))
+		.or_else(|| text.strip_prefix(r"\\?\").map(str::to_string));
+	stripped.map(PathBuf::from).unwrap_or(path)
+}
+
 fn canonical_or_absolute(path: &Path) -> PathBuf {
-	if let Ok(real) = path.canonicalize() {
-		// Windows canonical paths carry a verbatim prefix that a plain
-		// absolute path does not; strip it so prefixes compare equal.
-		let text = real.to_string_lossy();
-		let stripped = text
-			.strip_prefix(r"\\?\UNC\")
-			.map(|rest| format!(r"\\{rest}"))
-			.or_else(|| text.strip_prefix(r"\\?\").map(str::to_string));
-		return stripped.map(PathBuf::from).unwrap_or(real);
+	// Canonicalize the nearest existing ancestor and append the rest.
+	// A not-yet-created destination can sit under a symlinked folder
+	// (/var on macOS, /tmp on some Linux), and a plain lexical compare
+	// against the canonical source would miss that.
+	let mut existing = path.to_path_buf();
+	let mut rest: Vec<std::ffi::OsString> = Vec::new();
+	loop {
+		if let Ok(real) = existing.canonicalize() {
+			let mut out = strip_verbatim(real);
+			for part in rest.iter().rev() {
+				if part == ".." {
+					out.pop();
+				} else if part != "." {
+					out.push(part);
+				}
+			}
+			return out;
+		}
+		match existing.file_name() {
+			Some(name) => {
+				rest.push(name.to_os_string());
+				existing.pop();
+			}
+			None => break,
+		}
 	}
 	let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
 	let mut out = PathBuf::new();

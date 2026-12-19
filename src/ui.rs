@@ -22,6 +22,12 @@ Tab moves through the controls. Alt+A adds a folder. Alt+R removes the selected 
 Alt+B chooses the destination. Alt+S starts or pauses. Alt+H opens this help. Alt+X exits. \
 Closing the window hides it to the tray; watching continues. Use Exit in the tray menu, or the Exit button, to quit. \
 Alt+L starts BlindBack automatically at login. Alt+M makes it start minimized to the tray.\n\n\
+Once folders and a destination are set, backup starts by itself every launch. \
+The re-check minutes field sets how often BlindBack does a full incremental re-check: \
+it catches anything the watcher missed and retries a destination that was unreachable. \
+0 turns re-checks off; changes still copy as they happen. \
+The destination can be a local folder, a mapped network drive, or a network path you type, \
+such as a Hetzner Storage Box mounted in Windows Explorer.\n\n\
 A delete or rename in a source folder does the same in the backup.";
 
 // --- Speech -------------------------------------------------------------
@@ -77,6 +83,7 @@ pub struct App {
 	remove_button: Button,
 	dest_edit: TextCtrl,
 	browse_button: Button,
+	resync_edit: TextCtrl,
 	start_button: Button,
 	help_button: Button,
 	exit_button: Button,
@@ -97,7 +104,7 @@ pub struct App {
 pub fn build(report_rx: Receiver<Report>, report_tx: SyncSender<Report>) -> App {
 	let frame = Frame::builder()
 		.with_title(APP_NAME)
-		.with_size(Size::new(620, 460))
+		.with_size(Size::new(620, 500))
 		.build();
 	let panel = Panel::builder(&frame).build();
 
@@ -137,6 +144,13 @@ pub fn build(report_rx: Receiver<Report>, report_tx: SyncSender<Report>) -> App 
 	dest_row.add(&dest_edit, 1, SizerFlag::Expand | SizerFlag::All, 5);
 	dest_row.add(&browse, 0, SizerFlag::All, 5);
 
+	let resync_label = StaticText::builder(&panel)
+		.with_label("Re-check every (minutes, 0 for off)")
+		.build();
+	let resync_edit = TextCtrl::builder(&panel).build();
+	let resync_row = BoxSizer::builder(Orientation::Horizontal).build();
+	resync_row.add(&resync_edit, 0, SizerFlag::All, 5);
+
 	let main_buttons = BoxSizer::builder(Orientation::Horizontal).build();
 	main_buttons.add(&start_button, 0, SizerFlag::All, 5);
 	main_buttons.add(&help, 0, SizerFlag::All, 5);
@@ -158,6 +172,8 @@ pub fn build(report_rx: Receiver<Report>, report_tx: SyncSender<Report>) -> App 
 	sizer.add_sizer(&buttons, 0, SizerFlag::Left | SizerFlag::Bottom, 5);
 	sizer.add(&dest_label, 0, SizerFlag::Left | SizerFlag::Right | SizerFlag::Top, 5);
 	sizer.add_sizer(&dest_row, 0, SizerFlag::Expand | SizerFlag::All, 5);
+	sizer.add(&resync_label, 0, SizerFlag::Left | SizerFlag::Right | SizerFlag::Top, 5);
+	sizer.add_sizer(&resync_row, 0, SizerFlag::Left | SizerFlag::Bottom, 5);
 	sizer.add_sizer(&main_buttons, 0, SizerFlag::All, 5);
 	sizer.add_sizer(&startup_row, 0, SizerFlag::All, 5);
 	sizer.add(&status, 0, SizerFlag::Expand | SizerFlag::All, 5);
@@ -169,6 +185,7 @@ pub fn build(report_rx: Receiver<Report>, report_tx: SyncSender<Report>) -> App 
 	let config = Config::load(&config_file);
 	autostart_box.set_value(config.autostart);
 	minimized_box.set_value(config.start_minimized);
+	resync_edit.set_value(&config.resync_minutes.to_string());
 	let timer = Timer::new(&frame);
 
 	let app = App {
@@ -178,6 +195,7 @@ pub fn build(report_rx: Receiver<Report>, report_tx: SyncSender<Report>) -> App 
 		remove_button: remove,
 		dest_edit,
 		browse_button: browse,
+		resync_edit,
 		start_button,
 		help_button: help,
 		exit_button: exit,
@@ -216,6 +234,36 @@ impl App {
 		}
 		self.dest_edit
 			.set_value(&self.config.destination.display().to_string());
+		self.resync_edit
+			.set_value(&self.config.resync_minutes.to_string());
+	}
+
+	/// Reads the typed destination and re-check minutes into the config.
+	/// Typing is the only way to give a network path the folder dialog
+	/// cannot pick, such as a UNC share.
+	fn apply_edited_settings(&mut self) -> Result<(), String> {
+		let minutes: u32 = self
+			.resync_edit
+			.get_value()
+			.trim()
+			.parse()
+			.map_err(|_| "Re-check minutes must be a whole number, 0 or more.".to_string())?;
+		let destination = PathBuf::from(self.dest_edit.get_value().trim());
+		engine::check_layout(&destination, &self.config.sources)?;
+		self.config.destination = destination;
+		self.config.resync_minutes = minutes;
+		Ok(())
+	}
+
+	/// Once folders and a destination are configured, backup runs itself:
+	/// every launch starts watching without anyone pressing Start.
+	pub fn auto_start_if_configured(&mut self) {
+		if self.config.sources.is_empty() || self.config.destination.as_os_str().is_empty() {
+			return;
+		}
+		if let Err(e) = self.begin_watch() {
+			self.say_status(&e, Priority::High);
+		}
 	}
 
 	fn save(&self) {
@@ -285,10 +333,15 @@ impl App {
 			self.say_status("Add at least one folder to back up.", Priority::High);
 			return;
 		}
+		if let Err(e) = self.apply_edited_settings() {
+			self.say_status(&e, Priority::High);
+			return;
+		}
 		if self.config.destination.as_os_str().is_empty() {
 			self.say_status("Choose a destination folder first.", Priority::High);
 			return;
 		}
+		self.save();
 		if let Err(e) = self.begin_watch() {
 			self.say_status(&e, Priority::High);
 		}
@@ -414,6 +467,7 @@ impl App {
 	fn exit(&mut self) {
 		self.exiting = true;
 		self.watch = None;
+		let _ = self.apply_edited_settings();
 		self.save();
 		if let Some(tray) = &self.tray {
 			tray.icon.remove_icon();

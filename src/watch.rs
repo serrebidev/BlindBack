@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, SyncSender, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use notify::{EventKind, RecursiveMode, Watcher};
 
@@ -63,24 +63,34 @@ fn dest_for(config: &Config, source: &Path) -> PathBuf {
 	engine::dest_root(&config.destination, source, &config.sources)
 }
 
-fn run(config: Config, report_tx: SyncSender<Report>, stop_rx: Receiver<()>) {
-	// First pass: mirror everything that is missing or changed.
+/// One full incremental pass over every source. Returns the first error.
+fn full_sync(config: &Config) -> (usize, Option<String>) {
 	let mut copied = 0usize;
 	for source in &config.sources {
-		if stopped(&stop_rx) {
-			return;
-		}
-		match engine::sync_tree(source, &dest_for(&config, source)) {
+		match engine::sync_tree(source, &dest_for(config, source)) {
 			Ok(rep) => copied += rep.copied,
-			Err(e) => {
-				let _ = report_tx.send(Report::Error(e));
-				return;
-			}
+			Err(e) => return (copied, Some(e)),
 		}
 	}
-	let _ = report_tx.send(Report::Said(format!(
-		"Backup up to date. {copied} file(s) copied. Watching for changes."
-	)));
+	(copied, None)
+}
+
+fn run(config: Config, report_tx: SyncSender<Report>, stop_rx: Receiver<()>) {
+	// First pass: mirror everything that is missing or changed. A failure
+	// here (a network destination that is not up yet) must not end the
+	// run: watching starts anyway and the periodic re-check retries.
+	let (copied, first_error) = full_sync(&config);
+	// Speech only on reachability transitions, never on every retry.
+	let mut unreachable = first_error.is_some();
+	if let Some(e) = first_error {
+		let _ = report_tx.send(Report::Error(format!(
+			"{e} BlindBack will keep watching and retry at the next re-check."
+		)));
+	} else {
+		let _ = report_tx.send(Report::Said(format!(
+			"Backup up to date. {copied} file(s) copied. Watching for changes."
+		)));
+	}
 
 	let (event_tx, event_rx) = channel::<notify::Result<notify::Event>>();
 	let mut watcher = match notify::recommended_watcher(move |res| {
@@ -102,6 +112,8 @@ fn run(config: Config, report_tx: SyncSender<Report>, stop_rx: Receiver<()>) {
 		}
 	}
 
+	let interval = Duration::from_secs(u64::from(config.resync_minutes) * 60);
+	let mut next_resync = Instant::now() + interval;
 	loop {
 		if stopped(&stop_rx) {
 			return;
@@ -110,7 +122,30 @@ fn run(config: Config, report_tx: SyncSender<Report>, stop_rx: Receiver<()>) {
 		// file still being written is copied once, complete.
 		let first = match event_rx.recv_timeout(Duration::from_millis(250)) {
 			Ok(r) => r,
-			Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+			Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+				// Periodic re-check: incremental, so unchanged files cost
+				// a stat each. Retries a destination that was unreachable.
+				if config.resync_minutes > 0 && Instant::now() >= next_resync {
+					next_resync = Instant::now() + interval;
+					let (copied, error) = full_sync(&config);
+					match (error, unreachable) {
+						(Some(e), false) => {
+							unreachable = true;
+							let _ = report_tx.send(Report::Error(format!(
+								"{e} BlindBack will keep watching and retry at the next re-check."
+							)));
+						}
+						(None, true) => {
+							unreachable = false;
+							let _ = report_tx.send(Report::Said(format!(
+								"Backup destination is reachable again. {copied} file(s) copied. Backup up to date."
+							)));
+						}
+						_ => {}
+					}
+				}
+				continue;
+			}
 			Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
 		};
 		let mut paths: Vec<PathBuf> = Vec::new();
@@ -145,6 +180,7 @@ fn run(config: Config, report_tx: SyncSender<Report>, stop_rx: Receiver<()>) {
 			}
 		}
 		if let Some(e) = first_error {
+			unreachable = true;
 			let _ = report_tx.send(Report::Error(e));
 		}
 	}

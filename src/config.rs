@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
 	#[serde(default)]
 	pub destination: PathBuf,
@@ -16,6 +16,28 @@ pub struct Config {
 	/// Start with the window hidden in the tray.
 	#[serde(default)]
 	pub start_minimized: bool,
+	/// Minutes between full incremental re-checks. Catches changes the
+	/// watcher missed and retries a destination that was unreachable,
+	/// such as a network drive or Hetzner Storage Box mount that dropped.
+	/// 0 turns periodic re-checks off; changes still copy as they happen.
+	#[serde(default = "default_resync_minutes")]
+	pub resync_minutes: u32,
+}
+
+fn default_resync_minutes() -> u32 {
+	60
+}
+
+impl Default for Config {
+	fn default() -> Self {
+		Config {
+			destination: PathBuf::new(),
+			sources: Vec::new(),
+			autostart: false,
+			start_minimized: false,
+			resync_minutes: default_resync_minutes(),
+		}
+	}
 }
 
 impl Config {
@@ -88,9 +110,18 @@ mod tests {
 			sources: vec![PathBuf::from("C:\\Docs"), PathBuf::from("C:\\Pics")],
 			autostart: true,
 			start_minimized: true,
+			resync_minutes: 30,
 		};
 		cfg.save(&path).expect("save");
 		assert_eq!(Config::load(&path), cfg);
+		let _ = std::fs::remove_file(&path);
+	}
+
+	#[test]
+	fn old_config_without_resync_gets_default() {
+		let path = temp_file("old");
+		std::fs::write(&path, r#"{"destination":"D:\\Backup","sources":[]}"#).expect("seed");
+		assert_eq!(Config::load(&path).resync_minutes, 60);
 		let _ = std::fs::remove_file(&path);
 	}
 

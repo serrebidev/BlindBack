@@ -25,10 +25,15 @@ be near zero when nothing changes. Encryption is not a goal.
 ## Non-goals
 
 - No encryption, compression, snapshots, or history.
-- No cloud destinations.
+- No built-in cloud or network protocol. A destination on network
+  storage mounted by the OS (mapped drive or UNC path) is in scope
+  (added 0.2.0 for Hetzner Storage Box workflows).
 - No deletion holding area (user chose propagate deletes).
 - No service mode; tray app only.
-- No scheduling beyond Start/Pause.
+- Scheduling (added 0.2.0): backup auto-starts on launch once
+  configured, plus a configurable periodic incremental re-check
+  (`resync_minutes`, default 60, 0 = off) that also retries an
+  unreachable destination. No cron-style calendar scheduling.
 
 ## Constraints and user decisions
 

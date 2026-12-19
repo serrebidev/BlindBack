@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.0
+
+Remote destinations over SSH and FTP, with key and password login.
+
+- The destination can now be a remote address: `sftp://`, `ssh://`, or `scp://` for SSH/SFTP, and `ftp://` or `ftps://` for FTP. Type it in the destination field, such as `sftp://your-storagebox.de/backup` for a Hetzner Storage Box with SSH/SFTP or FTP turned on.
+- New remote login fields: user name, password, and key or certificate file. SSH logs in with the password, or with the private key file; the password field then holds the key passphrase when the key has one. FTP logs in with user name and password, or over FTPS with a client certificate file.
+- Remote backup follows the same rules as local: each source gets its own subfolder, only new and changed files copy (SSH compares size and modified time; FTP compares size), deletes propagate, backup starts by itself once configured, and the periodic re-check retries an unreachable server.
+- Passwords are stored as plain text in the settings file, like every other setting. Keep that file private.
+
 ## 0.2.0
 
 Backup that runs itself once configured, and network destinations that survive a dropped connection.

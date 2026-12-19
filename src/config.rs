@@ -22,6 +22,17 @@ pub struct Config {
 	/// 0 turns periodic re-checks off; changes still copy as they happen.
 	#[serde(default = "default_resync_minutes")]
 	pub resync_minutes: u32,
+	/// Login for a remote (`sftp://` / `ftp://`) destination.
+	#[serde(default)]
+	pub remote_user: String,
+	/// Remote password, or the private-key passphrase when a key file is
+	/// set. Stored as plain text, like everything else in this file.
+	#[serde(default)]
+	pub remote_password: String,
+	/// Private key file for SSH key login; client certificate file for
+	/// FTPS certificate login. Empty means password login.
+	#[serde(default)]
+	pub remote_key_file: PathBuf,
 }
 
 fn default_resync_minutes() -> u32 {
@@ -36,6 +47,9 @@ impl Default for Config {
 			autostart: false,
 			start_minimized: false,
 			resync_minutes: default_resync_minutes(),
+			remote_user: String::new(),
+			remote_password: String::new(),
+			remote_key_file: PathBuf::new(),
 		}
 	}
 }
@@ -111,6 +125,9 @@ mod tests {
 			autostart: true,
 			start_minimized: true,
 			resync_minutes: 30,
+			remote_user: "u123".to_string(),
+			remote_password: "secret".to_string(),
+			remote_key_file: PathBuf::from("C:\\keys\\id_ed25519"),
 		};
 		cfg.save(&path).expect("save");
 		assert_eq!(Config::load(&path), cfg);

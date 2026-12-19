@@ -26,8 +26,12 @@ Once folders and a destination are set, backup starts by itself every launch. \
 The re-check minutes field sets how often BlindBack does a full incremental re-check: \
 it catches anything the watcher missed and retries a destination that was unreachable. \
 0 turns re-checks off; changes still copy as they happen. \
-The destination can be a local folder, a mapped network drive, or a network path you type, \
-such as a Hetzner Storage Box mounted in Windows Explorer.\n\n\
+The destination can be a local folder, a mapped network drive, a network path you type, \
+or a remote address: sftp://, ssh:// or scp:// for SSH/SFTP, and ftp:// or ftps:// for FTP, \
+such as sftp://your-storagebox.de/backup for a Hetzner Storage Box. \
+For a remote destination, fill the remote user name, then either the password, \
+or the key or certificate file for key login (SSH private key, FTPS client certificate); \
+with a key, the password field holds the key passphrase when it has one.\n\n\
 A delete or rename in a source folder does the same in the backup.";
 
 // --- Speech -------------------------------------------------------------
@@ -84,6 +88,9 @@ pub struct App {
 	dest_edit: TextCtrl,
 	browse_button: Button,
 	resync_edit: TextCtrl,
+	remote_user_edit: TextCtrl,
+	remote_password_edit: TextCtrl,
+	remote_key_edit: TextCtrl,
 	start_button: Button,
 	help_button: Button,
 	exit_button: Button,
@@ -104,7 +111,7 @@ pub struct App {
 pub fn build(report_rx: Receiver<Report>, report_tx: SyncSender<Report>) -> App {
 	let frame = Frame::builder()
 		.with_title(APP_NAME)
-		.with_size(Size::new(620, 500))
+		.with_size(Size::new(620, 640))
 		.build();
 	let panel = Panel::builder(&frame).build();
 
@@ -118,7 +125,7 @@ pub fn build(report_rx: Receiver<Report>, report_tx: SyncSender<Report>) -> App 
 		.build();
 
 	let dest_label = StaticText::builder(&panel)
-		.with_label("&Destination folder")
+		.with_label("&Destination folder, or remote address (sftp://, ftp://)")
 		.build();
 	let dest_edit = TextCtrl::builder(&panel).build();
 	let browse = Button::builder(&panel)
@@ -151,6 +158,25 @@ pub fn build(report_rx: Receiver<Report>, report_tx: SyncSender<Report>) -> App 
 	let resync_row = BoxSizer::builder(Orientation::Horizontal).build();
 	resync_row.add(&resync_edit, 0, SizerFlag::All, 5);
 
+	let remote_user_label = StaticText::builder(&panel)
+		.with_label("Remote &user name (SSH and FTP only)")
+		.build();
+	let remote_user_edit = TextCtrl::builder(&panel).build();
+	let remote_password_label = StaticText::builder(&panel)
+		.with_label("Remote pass&word (or key passphrase)")
+		.build();
+	let remote_password_edit = TextCtrl::builder(&panel).build();
+	let remote_key_label = StaticText::builder(&panel)
+		.with_label("&Key or certificate file (SSH key, FTPS certificate; blank for password login)")
+		.build();
+	let remote_key_edit = TextCtrl::builder(&panel).build();
+	let remote_user_row = BoxSizer::builder(Orientation::Horizontal).build();
+	remote_user_row.add(&remote_user_edit, 1, SizerFlag::Expand | SizerFlag::All, 5);
+	let remote_password_row = BoxSizer::builder(Orientation::Horizontal).build();
+	remote_password_row.add(&remote_password_edit, 1, SizerFlag::Expand | SizerFlag::All, 5);
+	let remote_key_row = BoxSizer::builder(Orientation::Horizontal).build();
+	remote_key_row.add(&remote_key_edit, 1, SizerFlag::Expand | SizerFlag::All, 5);
+
 	let main_buttons = BoxSizer::builder(Orientation::Horizontal).build();
 	main_buttons.add(&start_button, 0, SizerFlag::All, 5);
 	main_buttons.add(&help, 0, SizerFlag::All, 5);
@@ -174,6 +200,12 @@ pub fn build(report_rx: Receiver<Report>, report_tx: SyncSender<Report>) -> App 
 	sizer.add_sizer(&dest_row, 0, SizerFlag::Expand | SizerFlag::All, 5);
 	sizer.add(&resync_label, 0, SizerFlag::Left | SizerFlag::Right | SizerFlag::Top, 5);
 	sizer.add_sizer(&resync_row, 0, SizerFlag::Left | SizerFlag::Bottom, 5);
+	sizer.add(&remote_user_label, 0, SizerFlag::Left | SizerFlag::Right | SizerFlag::Top, 5);
+	sizer.add_sizer(&remote_user_row, 0, SizerFlag::Expand | SizerFlag::All, 5);
+	sizer.add(&remote_password_label, 0, SizerFlag::Left | SizerFlag::Right | SizerFlag::Top, 5);
+	sizer.add_sizer(&remote_password_row, 0, SizerFlag::Expand | SizerFlag::All, 5);
+	sizer.add(&remote_key_label, 0, SizerFlag::Left | SizerFlag::Right | SizerFlag::Top, 5);
+	sizer.add_sizer(&remote_key_row, 0, SizerFlag::Expand | SizerFlag::All, 5);
 	sizer.add_sizer(&main_buttons, 0, SizerFlag::All, 5);
 	sizer.add_sizer(&startup_row, 0, SizerFlag::All, 5);
 	sizer.add(&status, 0, SizerFlag::Expand | SizerFlag::All, 5);
@@ -186,6 +218,9 @@ pub fn build(report_rx: Receiver<Report>, report_tx: SyncSender<Report>) -> App 
 	autostart_box.set_value(config.autostart);
 	minimized_box.set_value(config.start_minimized);
 	resync_edit.set_value(&config.resync_minutes.to_string());
+	remote_user_edit.set_value(&config.remote_user);
+	remote_password_edit.set_value(&config.remote_password);
+	remote_key_edit.set_value(&config.remote_key_file.display().to_string());
 	let timer = Timer::new(&frame);
 
 	let app = App {
@@ -196,6 +231,9 @@ pub fn build(report_rx: Receiver<Report>, report_tx: SyncSender<Report>) -> App 
 		dest_edit,
 		browse_button: browse,
 		resync_edit,
+		remote_user_edit,
+		remote_password_edit,
+		remote_key_edit,
 		start_button,
 		help_button: help,
 		exit_button: exit,
@@ -238,9 +276,10 @@ impl App {
 			.set_value(&self.config.resync_minutes.to_string());
 	}
 
-	/// Reads the typed destination and re-check minutes into the config.
-	/// Typing is the only way to give a network path the folder dialog
-	/// cannot pick, such as a UNC share.
+	/// Reads the typed destination, re-check minutes, and remote login
+	/// into the config. Typing is the only way to give a network path or
+	/// a remote URL the folder dialog cannot pick, such as a UNC share or
+	/// `sftp://u123@your-storagebox.de/backup`.
 	fn apply_edited_settings(&mut self) -> Result<(), String> {
 		let minutes: u32 = self
 			.resync_edit
@@ -248,9 +287,13 @@ impl App {
 			.trim()
 			.parse()
 			.map_err(|_| "Re-check minutes must be a whole number, 0 or more.".to_string())?;
-		let destination = PathBuf::from(self.dest_edit.get_value().trim());
-		engine::check_layout(&destination, &self.config.sources)?;
-		self.config.destination = destination;
+		let destination_text = self.dest_edit.get_value().trim().to_string();
+		self.config.remote_user = self.remote_user_edit.get_value().trim().to_string();
+		self.config.remote_password = self.remote_password_edit.get_value().to_string();
+		self.config.remote_key_file =
+			PathBuf::from(self.remote_key_edit.get_value().trim());
+		crate::remote::check_destination(&self.config, &destination_text)?;
+		self.config.destination = PathBuf::from(destination_text);
 		self.config.resync_minutes = minutes;
 		Ok(())
 	}
@@ -307,7 +350,11 @@ impl App {
 	}
 
 	fn begin_watch(&mut self) -> Result<(), String> {
-		engine::check_layout(&self.config.destination, &self.config.sources)?;
+		if crate::remote::is_remote(&self.config) {
+			crate::remote::parse(&self.config)?;
+		} else {
+			engine::check_layout(&self.config.destination, &self.config.sources)?;
+		}
 		let handle = crate::watch::start(self.config.clone(), self.report_tx.clone());
 		self.watch = Some(handle);
 		self.start_button.set_label("&Pause backup");
@@ -359,6 +406,7 @@ impl App {
 		let mut trial = self.config.sources.clone();
 		trial.push(path.clone());
 		if !self.config.destination.as_os_str().is_empty()
+			&& !crate::remote::is_remote(&self.config)
 			&& let Err(e) = engine::check_layout(&self.config.destination, &trial)
 		{
 			self.say_status(&e, Priority::High);

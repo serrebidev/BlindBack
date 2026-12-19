@@ -65,6 +65,11 @@ fn dest_for(config: &Config, source: &Path) -> PathBuf {
 
 /// One full incremental pass over every source. Returns the first error.
 fn full_sync(config: &Config) -> (usize, Option<String>) {
+	match crate::remote::full_sync_remote(config) {
+		Ok(Some(result)) => return result,
+		Ok(None) => {}
+		Err(e) => return (0, Some(e)),
+	}
 	let mut copied = 0usize;
 	for source in &config.sources {
 		match engine::sync_tree(source, &dest_for(config, source)) {
@@ -156,6 +161,23 @@ fn run(config: Config, report_tx: SyncSender<Report>, stop_rx: Receiver<()>) {
 		}
 		paths.sort();
 		paths.dedup();
+		if crate::remote::is_remote(&config) {
+			match crate::remote::apply_paths_remote(&config, &paths, &|path| {
+				owner_source(&config, path).map(|s| s.to_path_buf())
+			}) {
+				Ok(Some(Some(e))) => {
+					unreachable = true;
+					let _ = report_tx.send(Report::Error(e));
+				}
+				Ok(Some(None)) => {}
+				Ok(None) => {}
+				Err(e) => {
+					unreachable = true;
+					let _ = report_tx.send(Report::Error(e));
+				}
+			}
+			continue;
+		}
 		// A parent folder event already covers its children; applying the
 		// parent path only creates the folder, so children still copy.
 		let mut first_error: Option<String> = None;

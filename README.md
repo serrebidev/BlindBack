@@ -17,7 +17,7 @@ More serrebi projects: [projects.serrebiradio.com](https://projects.serrebiradio
 - Re-checks every period you set (60 minutes by default, 0 for off). Each re-check is incremental, catches anything the watcher missed, and retries a destination that was unreachable.
 - Deletes in a source delete the backup copy at once. This is deliberate: the destination always holds the last state of each source, nothing more.
 - Skips files that already match on later runs, so restarting or adding a folder costs almost nothing. That is the incremental part: only new and changed files ever copy.
-- The destination can be a local folder, a mapped network drive, or a typed network (UNC) path. An unreachable destination no longer stops backup: BlindBack keeps watching and retries at each re-check.
+- The destination can be a local folder, a mapped network drive, a typed network (UNC) path, or a remote server: `sftp://`, `ssh://`, or `scp://` for SSH/SFTP, and `ftp://` or `ftps://` for FTP. Remote login takes a user name plus a password, or a key file (SSH private key) or certificate file (FTPS client certificate); with a key, the password field holds its passphrase. An unreachable destination no longer stops backup: BlindBack keeps watching and retries at each re-check.
 - Two sources with the same folder name get a numeric suffix instead of overwriting each other.
 - Refuses a destination inside a source folder, because the backup would end up copying itself.
 - Closing the window hides BlindBack to the tray and watching continues. The tray menu opens the window, pauses or resumes backup, and exits.
@@ -26,16 +26,24 @@ More serrebi projects: [projects.serrebiradio.com](https://projects.serrebiradio
 - Costs almost nothing in the background while nothing changes. Copying happens on a worker thread, so the window stays responsive during a large first copy.
 - Native controls with a label before every control, logical Tab order, and Alt mnemonics on every button. Standard Windows folder dialogs for Add and Browse.
 - Settings are one plain JSON file you can read and edit in Notepad.
-- No encryption, no compression, no snapshots, no history, and no built-in cloud or network protocol. What you see in the destination is exactly what your sources held last.
+- No compression, no snapshots, and no history. What you see in the destination is exactly what your sources held last. SSH destinations are encrypted by SSH itself; plain FTP is not encrypted, so prefer SFTP or FTPS on untrusted networks.
 
-## Backing up to a Hetzner Storage Box (or any network storage)
+## Backing up to a Hetzner Storage Box (or any remote server)
 
-BlindBack copies to a folder, so network storage works through Windows itself:
+Two ways, both with the same automatic, incremental backup:
 
-1. In the Hetzner Robot panel, turn on SMB/CIFS (or WebDAV) for your Storage Box.
-2. In Windows Explorer, use "Map network drive" and connect the Storage Box share with your Storage Box username and password. Give it a drive letter, and tick reconnect at sign-in. A typed UNC path works too, without mapping.
-3. In BlindBack, pick that drive or type that path as the destination folder, add your source folders, and set the re-check period you want.
-4. Tick "Start automatically at login". From then on backup starts by itself, copies changes as they happen, and re-checks at your period. If the Storage Box or network is down at a re-check, BlindBack says so once, keeps watching your folders, and retries at the next re-check.
+**Directly over SSH or FTP**
+
+1. In the Hetzner Robot panel, turn on SSH/SFTP or FTP for your Storage Box.
+2. In BlindBack, type the destination, such as `sftp://your-storagebox.de/backup` (an `ftp://` address works the same way), add your source folders, and set the re-check period you want.
+3. Fill the remote user name, then either the remote password, or the key or certificate file: an SSH private key for SFTP, or an FTPS client certificate for `ftps://`. With a key, the password field holds the key passphrase when it has one.
+4. Tick "Start automatically at login". From then on backup starts by itself, copies changes as they happen, and re-checks at your period. If the server is unreachable at a re-check, BlindBack says so once, keeps watching your folders, and retries at the next re-check.
+
+**Through a mounted drive**
+
+In the Robot panel turn on SMB/CIFS (or WebDAV), map the share in Windows Explorer with a drive letter, and pick or type that path as the destination instead.
+
+Passwords and passphrases are stored as plain text in the settings file (`%APPDATA%\BlindBack\config.json`), like every other setting, so keep that file private.
 
 ## Help
 
@@ -70,7 +78,7 @@ Settings live in `%APPDATA%\BlindBack\config.json`. On macOS they are in `~/Libr
 
 This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
 
-BlindBack has no telemetry, analytics, accounts, or cloud anything, and it makes no network connections of its own. It copies files only between the folders you pick. If the destination folder you pick is on network storage, Windows carries those copies over the network for it.
+BlindBack has no telemetry, analytics, or accounts. It copies files only to the destination you pick: a folder on this machine, network storage Windows has mounted, or the SSH/FTP server whose address and login you gave it. It contacts nothing else.
 
 ## Building
 

@@ -1,6 +1,6 @@
 [package]
 name = "blindback"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 description = "Accessible immediate folder backup to one destination"
@@ -12,6 +12,9 @@ wxdragon = { version = "*", default-features = false, features = ["wx-extra-imag
 live-region = { git = "https://github.com/trypsynth/live-region", version = "0.3.3" }
 auto-launch = "*"
 notify = "*"
+# vendored-openssl: the Windows-native libssh2 backend (WinCNG) cannot do
+# Curve25519/Ed25519, which current OpenSSH servers require.
+ssh2 = { version = "*", features = ["vendored-openssl", "openssl-on-win32"] }
 serde = { version = "*", features = ["derive"] }
 serde_json = "*"
 

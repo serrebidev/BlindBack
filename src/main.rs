@@ -3,6 +3,7 @@
 
 mod config;
 mod engine;
+mod remote;
 mod ui;
 mod watch;
 

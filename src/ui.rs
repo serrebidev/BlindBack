@@ -736,7 +736,7 @@ fn preview_dialog(
 ) -> PreviewChoice {
 	const ID_DECIDE: Id = ID_HIGHEST + 8001;
 	let dialog = Dialog::builder(frame, "Backup preview")
-		.with_size(Size::new(540, 600))
+		.with_size(540, 600)
 		.with_style(DialogStyle::DefaultDialogStyle)
 		.build();
 	dialog.set_escape_id(ID_CANCEL);

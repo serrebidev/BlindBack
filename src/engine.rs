@@ -12,6 +12,61 @@ pub struct SyncReport {
 	pub deleted: usize,
 }
 
+/// What to do with one file whose backup copy has changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangedAction {
+	Overwrite,
+	/// Copy beside the old backup copy, keeping both.
+	Rename,
+	Skip,
+}
+
+/// What a full sync would do, computed without writing anything.
+/// Paths are relative to the source root; each list is sorted.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChangeSet {
+	pub added: Vec<PathBuf>,
+	pub changed: Vec<PathBuf>,
+	pub deleted: Vec<PathBuf>,
+	/// Files already identical in the backup.
+	pub unchanged: usize,
+}
+
+impl ChangeSet {
+	pub fn is_empty(&self) -> bool {
+		self.added.is_empty() && self.changed.is_empty() && self.deleted.is_empty()
+	}
+}
+
+/// The user's decisions for one planned sync. The defaults are the
+/// mirror behaviour: overwrite changed files, apply deletions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Decisions {
+	/// Action for each changed file; a file with no entry is overwritten.
+	pub changed: Vec<(PathBuf, ChangedAction)>,
+	/// True applies the plan's deletions; false keeps them in the backup.
+	pub apply_deletions: bool,
+}
+
+impl Default for Decisions {
+	fn default() -> Self {
+		Decisions {
+			changed: Vec::new(),
+			apply_deletions: true,
+		}
+	}
+}
+
+impl Decisions {
+	fn action_for(&self, rel: &Path) -> ChangedAction {
+		self.changed
+			.iter()
+			.find(|(path, _)| path == rel)
+			.map(|(_, action)| *action)
+			.unwrap_or(ChangedAction::Overwrite)
+	}
+}
+
 /// The folder name a source uses inside the destination.
 pub fn root_name(source: &Path) -> String {
 	source
@@ -189,12 +244,11 @@ pub fn remove_path(path: &Path) -> Result<(), String> {
 	result.map_err(|e| format!("Could not delete {}: {e}", path.display()))
 }
 
-/// Mirrors `source` into `dst_root`: copies new and changed files, then
-/// deletes destination entries that no longer exist in the source.
-pub fn sync_tree(source: &Path, dst_root: &Path) -> Result<SyncReport, String> {
-	let mut report = SyncReport::default();
-	std::fs::create_dir_all(dst_root)
-		.map_err(|e| format!("Could not create {}: {e}", dst_root.display()))?;
+/// Computes what mirroring `source` into `dst_root` would do, without
+/// writing anything: new files, changed files, and backup entries the
+/// source no longer has.
+pub fn plan_tree(source: &Path, dst_root: &Path) -> Result<ChangeSet, String> {
+	let mut plan = ChangeSet::default();
 	let mut keep: HashSet<PathBuf> = HashSet::new();
 	let mut stack = vec![source.to_path_buf()];
 	while let Some(dir) = stack.pop() {
@@ -208,32 +262,37 @@ pub fn sync_tree(source: &Path, dst_root: &Path) -> Result<SyncReport, String> {
 				.map_err(|_| format!("{} is outside {}", path.display(), source.display()))?
 				.to_path_buf();
 			keep.insert(rel.clone());
-			let target = dst_root.join(&rel);
 			let kind = entry
 				.file_type()
 				.map_err(|e| format!("Could not read {}: {e}", path.display()))?;
 			if kind.is_dir() {
-				std::fs::create_dir_all(&target)
-					.map_err(|e| format!("Could not create {}: {e}", target.display()))?;
 				stack.push(path);
-			} else if needs_copy(&path, &target) {
-				copy_file(&path, &target)?;
-				report.copied += 1;
 			} else {
-				report.skipped += 1;
+				let target = dst_root.join(&rel);
+				if std::fs::symlink_metadata(&target).is_err() {
+					plan.added.push(rel);
+				} else if needs_copy(&path, &target) {
+					plan.changed.push(rel);
+				} else {
+					plan.unchanged += 1;
+				}
 			}
 		}
 	}
-	prune_gone(dst_root, dst_root, source, &keep, &mut report)?;
-	Ok(report)
+	if dst_root.exists() {
+		collect_deleted(dst_root, dst_root, &keep, &mut plan.deleted)?;
+	}
+	plan.added.sort();
+	plan.changed.sort();
+	plan.deleted.sort();
+	Ok(plan)
 }
 
-fn prune_gone(
+fn collect_deleted(
 	root: &Path,
 	dir: &Path,
-	_source: &Path,
 	keep: &HashSet<PathBuf>,
-	report: &mut SyncReport,
+	deleted: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
 	let Ok(entries) = std::fs::read_dir(dir) else {
 		return Ok(());
@@ -244,25 +303,132 @@ fn prune_gone(
 			Ok(r) => r.to_path_buf(),
 			Err(_) => continue,
 		};
-		let is_dir = entry
+		if entry
 			.file_type()
 			.map(|k| k.is_dir())
-			.unwrap_or(false);
-		if is_dir {
-			prune_gone(root, &path, _source, keep, report)?;
-			if !keep.contains(&rel)
-				&& let Ok(mut rd) = std::fs::read_dir(&path)
-				&& rd.next().is_none()
-			{
-				let _ = std::fs::remove_dir(&path);
-				report.deleted += 1;
-			}
-		} else if !keep.contains(&rel) {
-			remove_path(&path)?;
-			report.deleted += 1;
+			.unwrap_or(false)
+		{
+			collect_deleted(root, &path, keep, deleted)?;
+		}
+		if !keep.contains(&rel) {
+			deleted.push(rel);
 		}
 	}
 	Ok(())
+}
+
+/// The first free `name (2).ext`, `name (3).ext`, ... for `rel` inside
+/// `dst_root`: where a renamed copy goes so both copies are kept. The
+/// suffix matches the one `dest_root` gives same-name sources.
+pub fn renamed_target(dst_root: &Path, rel: &Path) -> PathBuf {
+	let parent = rel.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+	let stem = rel
+		.file_stem()
+		.map(|s| s.to_string_lossy().into_owned())
+		.unwrap_or_default();
+	let file_name = rel
+		.file_name()
+		.map(|n| n.to_string_lossy().into_owned())
+		.unwrap_or_default();
+	let extension = rel
+		.extension()
+		.map(|e| format!(".{}", e.to_string_lossy()))
+		.unwrap_or_default();
+	let mut n = 2;
+	loop {
+		let candidate = if stem.is_empty() {
+			parent.join(format!("{file_name} ({n})"))
+		} else {
+			parent.join(format!("{stem} ({n}){extension}"))
+		};
+		if !dst_root.join(&candidate).exists() {
+			return candidate;
+		}
+		n += 1;
+	}
+}
+
+/// Applies a plan from [`plan_tree`] under the user's decisions.
+pub fn apply_plan(
+	source: &Path,
+	dst_root: &Path,
+	plan: &ChangeSet,
+	decisions: &Decisions,
+) -> Result<SyncReport, String> {
+	let mut report = SyncReport {
+		copied: 0,
+		skipped: plan.unchanged,
+		deleted: 0,
+	};
+	std::fs::create_dir_all(dst_root)
+		.map_err(|e| format!("Could not create {}: {e}", dst_root.display()))?;
+	create_source_dirs(source, dst_root)?;
+	for rel in &plan.added {
+		copy_file(&source.join(rel), &dst_root.join(rel))?;
+		report.copied += 1;
+	}
+	for rel in &plan.changed {
+		match decisions.action_for(rel) {
+			ChangedAction::Overwrite => {
+				copy_file(&source.join(rel), &dst_root.join(rel))?;
+				report.copied += 1;
+			}
+			ChangedAction::Rename => {
+				let target = renamed_target(dst_root, rel);
+				copy_file(&source.join(rel), &dst_root.join(&target))?;
+				report.copied += 1;
+			}
+			ChangedAction::Skip => {
+				report.skipped += 1;
+			}
+		}
+	}
+	if decisions.apply_deletions {
+		for rel in &plan.deleted {
+			let target = dst_root.join(rel);
+			if std::fs::symlink_metadata(&target).is_ok() {
+				remove_path(&target)?;
+				report.deleted += 1;
+			}
+		}
+	}
+	Ok(report)
+}
+
+/// Creates the backup copy of every source folder, including empty ones,
+/// so a plan application mirrors the full tree shape.
+fn create_source_dirs(source: &Path, dst_root: &Path) -> Result<(), String> {
+	let mut stack = vec![source.to_path_buf()];
+	while let Some(dir) = stack.pop() {
+		let entries = std::fs::read_dir(&dir)
+			.map_err(|e| format!("Could not read {}: {e}", dir.display()))?;
+		for entry in entries {
+			let entry = entry.map_err(|e| format!("Could not read {}: {e}", dir.display()))?;
+			let kind = entry
+				.file_type()
+				.map_err(|e| format!("Could not read {}: {e}", entry.path().display()))?;
+			if kind.is_dir() {
+				let path = entry.path();
+				let rel = path
+					.strip_prefix(source)
+					.map_err(|_| {
+						format!("{} is outside {}", path.display(), source.display())
+					})?;
+				let target = dst_root.join(rel);
+				std::fs::create_dir_all(&target)
+					.map_err(|e| format!("Could not create {}: {e}", target.display()))?;
+				stack.push(path);
+			}
+		}
+	}
+	Ok(())
+}
+
+/// Mirrors `source` into `dst_root`: copies new and changed files, then
+/// deletes destination entries that no longer exist in the source.
+pub fn sync_tree(source: &Path, dst_root: &Path) -> Result<SyncReport, String> {
+	let plan = plan_tree(source, dst_root)?;
+	apply_plan(source, dst_root, &plan, &Decisions::default())
 }
 
 /// Applies one watched path: copies it (file or folder created) or deletes
@@ -339,6 +505,128 @@ mod tests {
 		std::fs::remove_file(src.join("b.txt")).expect("delete");
 		sync_path(&src, &dst, &src.join("b.txt")).expect("delete applies");
 		assert!(!dst.join("b.txt").exists());
+		let _ = std::fs::remove_dir_all(&base);
+	}
+
+	/// A synced tree, then one file added, one changed, one deleted.
+	fn seeded_plan(name: &str) -> (PathBuf, PathBuf, PathBuf, ChangeSet) {
+		let base = scratch(name);
+		let src = base.join("Docs");
+		let dst = base.join("Backup").join("Docs");
+		put(&src.join("same.txt"), "same");
+		put(&src.join("edit.txt"), "before");
+		put(&src.join("sub").join("gone.txt"), "gone");
+		sync_tree(&src, &dst).expect("seed sync");
+		put(&src.join("new.txt"), "new");
+		put(&src.join("edit.txt"), "after, edited");
+		std::fs::remove_file(src.join("sub").join("gone.txt")).expect("delete source");
+		let plan = plan_tree(&src, &dst).expect("plan");
+		(base, src, dst, plan)
+	}
+
+	#[test]
+	fn plan_classifies_added_changed_and_deleted() {
+		let (base, _src, _dst, plan) = seeded_plan("classify");
+		assert_eq!(plan.added, vec![PathBuf::from("new.txt")]);
+		assert_eq!(plan.changed, vec![PathBuf::from("edit.txt")]);
+		assert_eq!(
+			plan.deleted,
+			vec![PathBuf::from("sub").join("gone.txt")]
+		);
+		assert_eq!(plan.unchanged, 1);
+		let _ = std::fs::remove_dir_all(&base);
+	}
+
+	#[test]
+	fn plan_writes_nothing() {
+		let (base, _src, dst, _plan) = seeded_plan("readonly");
+		assert!(!dst.join("new.txt").exists(), "plan must not copy");
+		assert_eq!(
+			std::fs::read_to_string(dst.join("edit.txt")).unwrap(),
+			"before",
+			"plan must not overwrite"
+		);
+		assert!(
+			dst.join("sub").join("gone.txt").exists(),
+			"plan must not delete"
+		);
+		let _ = std::fs::remove_dir_all(&base);
+	}
+
+	#[test]
+	fn apply_rename_keeps_both_and_deletions_follow_the_decision() {
+		let (base, src, dst, plan) = seeded_plan("apply");
+		let decisions = Decisions {
+			changed: vec![(PathBuf::from("edit.txt"), ChangedAction::Rename)],
+			apply_deletions: false,
+		};
+		let report = apply_plan(&src, &dst, &plan, &decisions).expect("apply");
+		assert_eq!(report.copied, 2, "the added file and the renamed copy");
+		assert_eq!(report.deleted, 0, "deletions were kept");
+		assert_eq!(std::fs::read_to_string(dst.join("edit.txt")).unwrap(), "before");
+		assert_eq!(
+			std::fs::read_to_string(dst.join("edit (2).txt")).unwrap(),
+			"after, edited"
+		);
+		assert!(dst.join("sub").join("gone.txt").exists(), "kept deletion stays");
+		let plan = plan_tree(&src, &dst).expect("replan");
+		let report = apply_plan(&src, &dst, &plan, &Decisions::default()).expect("apply mirror");
+		assert_eq!(report.deleted, 2, "the kept deletion and the renamed copy");
+		assert!(!dst.join("sub").join("gone.txt").exists());
+		assert_eq!(
+			std::fs::read_to_string(dst.join("edit.txt")).unwrap(),
+			"after, edited"
+		);
+		let _ = std::fs::remove_dir_all(&base);
+	}
+
+	#[test]
+	fn apply_skip_and_overwrite_per_file() {
+		let (base, src, dst, plan) = seeded_plan("skip");
+		let decisions = Decisions {
+			changed: vec![(PathBuf::from("edit.txt"), ChangedAction::Skip)],
+			apply_deletions: true,
+		};
+		let report = apply_plan(&src, &dst, &plan, &decisions).expect("apply");
+		assert_eq!(report.copied, 1, "only the added file copies");
+		assert_eq!(report.skipped, 2, "unchanged plus the skipped change");
+		assert_eq!(std::fs::read_to_string(dst.join("edit.txt")).unwrap(), "before");
+		let plan = plan_tree(&src, &dst).expect("replan");
+		let decisions = Decisions {
+			changed: vec![(PathBuf::from("edit.txt"), ChangedAction::Overwrite)],
+			apply_deletions: true,
+		};
+		apply_plan(&src, &dst, &plan, &decisions).expect("apply overwrite");
+		assert_eq!(
+			std::fs::read_to_string(dst.join("edit.txt")).unwrap(),
+			"after, edited"
+		);
+		let _ = std::fs::remove_dir_all(&base);
+	}
+
+	#[test]
+	fn rename_target_takes_the_first_free_suffix() {
+		let base = scratch("rename");
+		let dst = base.join("Backup");
+		put(&dst.join("a.txt"), "1");
+		assert_eq!(
+			renamed_target(&dst, Path::new("a.txt")),
+			PathBuf::from("a (2).txt")
+		);
+		put(&dst.join("a (2).txt"), "2");
+		assert_eq!(
+			renamed_target(&dst, Path::new("a.txt")),
+			PathBuf::from("a (3).txt")
+		);
+		assert_eq!(
+			renamed_target(&dst, Path::new("sub").join("a.txt").as_path()),
+			PathBuf::from("sub").join("a (2).txt")
+		);
+		put(&dst.join("noext"), "1");
+		assert_eq!(
+			renamed_target(&dst, Path::new("noext")),
+			PathBuf::from("noext (2)")
+		);
 		let _ = std::fs::remove_dir_all(&base);
 	}
 

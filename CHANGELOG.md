@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.0
+
+An optional preview before a full backup, so nothing is copied or deleted unseen.
+
+- New "Preview changes before backup" setting, off by default. With it on, a full backup (at start, and at each re-check) first lists what would be added, changed, and deleted in each folder, and waits for your go-ahead. Nothing is written until you answer, and cancelling the preview copies nothing for that folder. Watching still copies changes as they happen; only full backups pause for the preview. The preview covers local destinations; remote destinations back up as before.
+- Changed files are decided one by one, like Windows Explorer: overwrite the backup copy, rename so both copies are kept (the new copy gets a name like "report (2).txt"), or skip the file. "Use this for all changed files" answers for the rest and is remembered, so you are asked once.
+- Deletions get their own decision: delete them from the backup, or keep them in the backup. The new "When a file has changed" and "When the preview lists deletions" settings hold your remembered answers, so BlindBack asks only until you have told it once. With the preview off, deletes still mirror at once, as they always have.
+
 ## 0.3.1
 
 - "Start automatically at login" works in the Microsoft Store copy. Windows ignored the entry that copy made, so BlindBack never started. If you turn BlindBack off in Windows Settings, Apps, Startup, turn it on again there.

@@ -4,6 +4,67 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+/// The remembered answer for a file whose backup copy has changed.
+/// `Ask` decides in the preview each time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChangedFileAction {
+	#[default]
+	Ask,
+	Overwrite,
+	Rename,
+	Skip,
+}
+
+impl ChangedFileAction {
+	/// The settings list order: Ask, Overwrite, Rename, Skip.
+	pub fn from_index(index: u32) -> ChangedFileAction {
+		match index {
+			1 => ChangedFileAction::Overwrite,
+			2 => ChangedFileAction::Rename,
+			3 => ChangedFileAction::Skip,
+			_ => ChangedFileAction::Ask,
+		}
+	}
+
+	pub fn index(self) -> u32 {
+		match self {
+			ChangedFileAction::Ask => 0,
+			ChangedFileAction::Overwrite => 1,
+			ChangedFileAction::Rename => 2,
+			ChangedFileAction::Skip => 3,
+		}
+	}
+}
+
+/// The remembered answer for the deletions a preview lists.
+/// `Ask` decides in the preview each time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PreviewDeletions {
+	#[default]
+	Ask,
+	Delete,
+	Keep,
+}
+
+impl PreviewDeletions {
+	/// The settings list order: Ask, Delete, Keep.
+	pub fn from_index(index: u32) -> PreviewDeletions {
+		match index {
+			1 => PreviewDeletions::Delete,
+			2 => PreviewDeletions::Keep,
+			_ => PreviewDeletions::Ask,
+		}
+	}
+
+	pub fn index(self) -> u32 {
+		match self {
+			PreviewDeletions::Ask => 0,
+			PreviewDeletions::Delete => 1,
+			PreviewDeletions::Keep => 2,
+		}
+	}
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
 	#[serde(default)]
@@ -22,6 +83,20 @@ pub struct Config {
 	/// 0 turns periodic re-checks off; changes still copy as they happen.
 	#[serde(default = "default_resync_minutes")]
 	pub resync_minutes: u32,
+	/// Show what a full sync would add, change, and delete, and wait
+	/// for the user's go-ahead before it writes anything. Watching
+	/// still copies changes as they happen either way.
+	#[serde(default)]
+	pub preview_before_sync: bool,
+	/// The remembered answer for changed files; `Ask` decides in the
+	/// preview. The preview's "use this for all" writes here.
+	#[serde(default)]
+	pub changed_file_action: ChangedFileAction,
+	/// The remembered answer for preview deletions; `Ask` decides in
+	/// the preview. There is no silent path: with the preview off,
+	/// deletions mirror at once, as they always have.
+	#[serde(default)]
+	pub preview_deletions: PreviewDeletions,
 	/// Login for a remote (`sftp://` / `ftp://`) destination.
 	#[serde(default)]
 	pub remote_user: String,
@@ -47,6 +122,9 @@ impl Default for Config {
 			autostart: false,
 			start_minimized: false,
 			resync_minutes: default_resync_minutes(),
+			preview_before_sync: false,
+			changed_file_action: ChangedFileAction::Ask,
+			preview_deletions: PreviewDeletions::Ask,
 			remote_user: String::new(),
 			remote_password: String::new(),
 			remote_key_file: PathBuf::new(),
@@ -125,6 +203,9 @@ mod tests {
 			autostart: true,
 			start_minimized: true,
 			resync_minutes: 30,
+			preview_before_sync: true,
+			changed_file_action: ChangedFileAction::Rename,
+			preview_deletions: PreviewDeletions::Keep,
 			remote_user: "u123".to_string(),
 			remote_password: "secret".to_string(),
 			remote_key_file: PathBuf::from("C:\\keys\\id_ed25519"),
@@ -140,6 +221,36 @@ mod tests {
 		std::fs::write(&path, r#"{"destination":"D:\\Backup","sources":[]}"#).expect("seed");
 		assert_eq!(Config::load(&path).resync_minutes, 60);
 		let _ = std::fs::remove_file(&path);
+	}
+
+	#[test]
+	fn old_config_without_preview_gets_ask_defaults() {
+		let path = temp_file("oldpreview");
+		std::fs::write(&path, r#"{"destination":"D:\\Backup","sources":[]}"#).expect("seed");
+		let cfg = Config::load(&path);
+		assert!(!cfg.preview_before_sync);
+		assert_eq!(cfg.changed_file_action, ChangedFileAction::Ask);
+		assert_eq!(cfg.preview_deletions, PreviewDeletions::Ask);
+		let _ = std::fs::remove_file(&path);
+	}
+
+	#[test]
+	fn action_indexes_round_trip() {
+		for action in [
+			ChangedFileAction::Ask,
+			ChangedFileAction::Overwrite,
+			ChangedFileAction::Rename,
+			ChangedFileAction::Skip,
+		] {
+			assert_eq!(ChangedFileAction::from_index(action.index()), action);
+		}
+		for choice in [
+			PreviewDeletions::Ask,
+			PreviewDeletions::Delete,
+			PreviewDeletions::Keep,
+		] {
+			assert_eq!(PreviewDeletions::from_index(choice.index()), choice);
+		}
 	}
 
 	#[test]

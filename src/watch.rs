@@ -18,6 +18,14 @@ pub enum Report {
 	Said(String),
 	/// A failure, spoken at high priority.
 	Error(String),
+	/// A full sync planned changes and waits for the user's decision.
+	/// The UI answers on `reply`: the decisions to apply, or `None` to
+	/// copy nothing for this source.
+	PlanReady {
+		source_name: String,
+		plan: engine::ChangeSet,
+		reply: SyncSender<Option<engine::Decisions>>,
+	},
 }
 
 pub struct WatchHandle {
@@ -64,7 +72,14 @@ fn dest_for(config: &Config, source: &Path) -> PathBuf {
 }
 
 /// One full incremental pass over every source. Returns the first error.
-fn full_sync(config: &Config) -> (usize, Option<String>) {
+/// With the preview on, a local pass plans each source first and waits
+/// for the UI's decision; nothing is written before the user answers.
+/// Remote destinations have no preview and sync as before.
+fn full_sync(
+	config: &Config,
+	report_tx: &SyncSender<Report>,
+	stop_rx: &Receiver<()>,
+) -> (usize, Option<String>) {
 	match crate::remote::full_sync_remote(config) {
 		Ok(Some(result)) => return result,
 		Ok(None) => {}
@@ -72,9 +87,50 @@ fn full_sync(config: &Config) -> (usize, Option<String>) {
 	}
 	let mut copied = 0usize;
 	for source in &config.sources {
-		match engine::sync_tree(source, &dest_for(config, source)) {
-			Ok(rep) => copied += rep.copied,
+		let dst = dest_for(config, source);
+		if !config.preview_before_sync {
+			match engine::sync_tree(source, &dst) {
+				Ok(rep) => copied += rep.copied,
+				Err(e) => return (copied, Some(e)),
+			}
+			continue;
+		}
+		let plan = match engine::plan_tree(source, &dst) {
+			Ok(plan) => plan,
 			Err(e) => return (copied, Some(e)),
+		};
+		if plan.is_empty() {
+			continue;
+		}
+		let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel::<Option<engine::Decisions>>(1);
+		let _ = report_tx.send(Report::PlanReady {
+			source_name: engine::root_name(source),
+			plan: plan.clone(),
+			reply: reply_tx,
+		});
+		// Wait for the decision, still watching for a stop.
+		let decision = loop {
+			match reply_rx.recv_timeout(Duration::from_millis(250)) {
+				Ok(decision) => break Some(decision),
+				Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+					if stopped(stop_rx) {
+						return (copied, None);
+					}
+				}
+				Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break None,
+			}
+		};
+		match decision {
+			Some(Some(decisions)) => match engine::apply_plan(source, &dst, &plan, &decisions) {
+				Ok(rep) => copied += rep.copied,
+				Err(e) => return (copied, Some(e)),
+			},
+			_ => {
+				let _ = report_tx.send(Report::Said(format!(
+					"Backup preview cancelled for {}. Nothing was copied for it.",
+					engine::root_name(source)
+				)));
+			}
 		}
 	}
 	(copied, None)
@@ -84,7 +140,7 @@ fn run(config: Config, report_tx: SyncSender<Report>, stop_rx: Receiver<()>) {
 	// First pass: mirror everything that is missing or changed. A failure
 	// here (a network destination that is not up yet) must not end the
 	// run: watching starts anyway and the periodic re-check retries.
-	let (copied, first_error) = full_sync(&config);
+	let (copied, first_error) = full_sync(&config, &report_tx, &stop_rx);
 	// Speech only on reachability transitions, never on every retry.
 	let mut unreachable = first_error.is_some();
 	if let Some(e) = first_error {
@@ -132,7 +188,7 @@ fn run(config: Config, report_tx: SyncSender<Report>, stop_rx: Receiver<()>) {
 				// a stat each. Retries a destination that was unreachable.
 				if config.resync_minutes > 0 && Instant::now() >= next_resync {
 					next_resync = Instant::now() + interval;
-					let (copied, error) = full_sync(&config);
+					let (copied, error) = full_sync(&config, &report_tx, &stop_rx);
 					match (error, unreachable) {
 						(Some(e), false) => {
 							unreachable = true;

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.0
+
+The backup preview now covers remote destinations too.
+
+- With "Preview changes before backup" on, a full backup to an SSH/SFTP or FTP destination first lists what would be added, changed, and deleted on the server, and waits for your go-ahead, exactly like a local destination. Nothing is uploaded or deleted until you answer, and cancelling the preview copies nothing for that folder. The plan uses the same test the remote sync itself uses, so what the preview lists is what the backup would do: SSH compares size and modified time, FTP compares size.
+- Changed files on the server get the same decisions as local ones: overwrite the backup copy, rename so both copies are kept, or skip the file. Deletions on the server get their own decision too: delete them, or keep them in the backup. The "When a file has changed" and "When the preview lists deletions" settings remember your answers for remote folders as well.
+
 ## 0.4.0
 
 An optional preview before a full backup, so nothing is copied or deleted unseen.

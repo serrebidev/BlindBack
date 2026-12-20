@@ -436,15 +436,27 @@ fn local_mtime_secs(path: &Path) -> u64 {
 		.unwrap_or(0)
 }
 
-/// Mirrors `source` into the remote `root`: copies new and changed files,
-/// then deletes remote entries that no longer exist in the source.
-pub fn sync_tree_remote(
+/// A plan path (OS separators) as a remote relative path (`/` separators).
+fn rel_of(rel: &Path) -> String {
+	rel.to_string_lossy().replace('\\', "/")
+}
+
+/// A remote relative path (`/` separators) as a plan path.
+fn rel_path(rel: &str) -> PathBuf {
+	rel.split('/').collect()
+}
+
+/// Computes what mirroring `source` into the remote `root` would do,
+/// without writing anything: the remote twin of `engine::plan_tree`.
+/// The copy test is the one `sync_tree_remote` has always used, so the
+/// plan predicts the sync's own decisions: size, plus modified time
+/// when the server reports one (SSH does, FTP does not).
+pub fn plan_tree_remote(
 	ops: &mut dyn Ops,
 	source: &Path,
 	root: &str,
-) -> Result<SyncReport, String> {
-	let mut report = SyncReport::default();
-	ops.mkdir_p(root)?;
+) -> Result<engine::ChangeSet, String> {
+	let mut plan = engine::ChangeSet::default();
 	let mut keep: HashSet<String> = HashSet::new();
 	let mut stack = vec![source.to_path_buf()];
 	while let Some(dir) = stack.pop() {
@@ -459,67 +471,232 @@ pub fn sync_tree_remote(
 			if !rel.is_empty() {
 				keep.insert(rel.clone());
 			}
-			let target = join_remote(root, &rel);
 			let kind = entry
 				.file_type()
 				.map_err(|e| format!("Could not read {}: {e}", path.display()))?;
 			if kind.is_dir() {
-				ops.mkdir_p(&target)?;
 				stack.push(path);
 			} else {
+				let target = join_remote(root, &rel);
 				let local_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
 				let mtime = local_mtime_secs(&path);
-				let skip = match ops.file_info(&target) {
-					Some((size, Some(remote_mtime))) => {
-						size == local_len && remote_mtime == mtime
+				match ops.file_info(&target) {
+					None => plan.added.push(rel_path(&rel)),
+					Some((size, Some(remote_mtime)))
+						if size == local_len && remote_mtime == mtime =>
+					{
+						plan.unchanged += 1;
 					}
-					Some((size, None)) => size == local_len,
-					None => false,
-				};
-				if skip {
-					report.skipped += 1;
-				} else {
-					ops.upload(&path, &target, mtime)?;
-					report.copied += 1;
+					Some((size, None)) if size == local_len => {
+						plan.unchanged += 1;
+					}
+					Some(_) => plan.changed.push(rel_path(&rel)),
 				}
 			}
 		}
 	}
-	prune_remote(ops, root, root, &keep, &mut report)?;
-	Ok(report)
+	collect_deleted_remote(ops, root, root, &keep, &mut plan)?;
+	plan.added.sort();
+	plan.changed.sort();
+	plan.deleted.sort();
+	Ok(plan)
 }
 
-fn prune_remote(
+/// Collects the remote entries under `root` that the source no longer
+/// has, mirroring `engine::plan_tree`'s deletion scan. A folder that
+/// cannot be listed (the root before the first sync, above all) simply
+/// contributes nothing. Folder-ness is tested the way the prune in the
+/// sync itself tests it: a listing that succeeds.
+fn collect_deleted_remote(
 	ops: &mut dyn Ops,
 	root: &str,
 	dir: &str,
 	keep: &HashSet<String>,
-	report: &mut SyncReport,
+	plan: &mut engine::ChangeSet,
 ) -> Result<(), String> {
-	for name in ops.list(dir)? {
+	let Ok(names) = ops.list(dir) else {
+		return Ok(());
+	};
+	for name in names {
 		let path = join_remote(dir, &name);
 		let rel = path
 			.strip_prefix(&format!("{}/", root.trim_end_matches('/')))
 			.unwrap_or("")
 			.to_string();
-		if keep.contains(&rel) {
-			if ops.list(&path).is_ok() {
-				prune_remote(ops, root, &path, keep, report)?;
-			}
-			continue;
+		if ops.list(&path).is_ok() {
+			collect_deleted_remote(ops, root, &path, keep, plan)?;
 		}
-		// Not in the source any more: delete files, and folders whole.
-		match ops.list(&path) {
-			Ok(_) => {
-				delete_tree(ops, &path, report)?;
-			}
-			Err(_) => {
-				ops.delete_file(&path)?;
-				report.deleted += 1;
+		if !keep.contains(&rel) {
+			plan.deleted.push(rel_path(&rel));
+		}
+	}
+	Ok(())
+}
+
+fn remote_exists(ops: &mut dyn Ops, path: &str) -> bool {
+	ops.file_info(path).is_some() || ops.list(path).is_ok()
+}
+
+/// The remote twin of `engine::renamed_target`: the first free
+/// `name (2).ext`, `name (3).ext`, ... for `rel` under `root`, checked
+/// against the server at apply time.
+fn renamed_target_remote(ops: &mut dyn Ops, root: &str, rel: &Path) -> String {
+	let rel_str = rel_of(rel);
+	let (parent, file_name) = match rel_str.rsplit_once('/') {
+		Some((p, n)) => (p.to_string(), n.to_string()),
+		None => (String::new(), rel_str.clone()),
+	};
+	let (stem, extension) = match file_name.rsplit_once('.') {
+		Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
+		_ => (file_name.clone(), String::new()),
+	};
+	let mut n = 2;
+	loop {
+		let candidate = if stem.is_empty() {
+			format!("{file_name} ({n})")
+		} else {
+			format!("{stem} ({n}){extension}")
+		};
+		let candidate_rel = if parent.is_empty() {
+			candidate
+		} else {
+			format!("{parent}/{candidate}")
+		};
+		if !remote_exists(ops, &join_remote(root, &candidate_rel)) {
+			return candidate_rel;
+		}
+		n += 1;
+	}
+}
+
+/// Creates the remote copy of every source folder, including empty
+/// ones, so a plan application mirrors the full tree shape.
+fn create_source_dirs_remote(
+	ops: &mut dyn Ops,
+	source: &Path,
+	root: &str,
+) -> Result<(), String> {
+	let mut stack = vec![source.to_path_buf()];
+	while let Some(dir) = stack.pop() {
+		let entries = std::fs::read_dir(&dir)
+			.map_err(|e| format!("Could not read {}: {e}", dir.display()))?;
+		for entry in entries {
+			let entry = entry.map_err(|e| format!("Could not read {}: {e}", dir.display()))?;
+			let kind = entry
+				.file_type()
+				.map_err(|e| format!("Could not read {}: {e}", entry.path().display()))?;
+			if kind.is_dir() {
+				let path = entry.path();
+				if let Some(rel) = rel_string(source, &path) {
+					ops.mkdir_p(&join_remote(root, &rel))?;
+				}
+				stack.push(path);
 			}
 		}
 	}
 	Ok(())
+}
+
+/// Applies a plan from [`plan_tree_remote`] under the user's decisions:
+/// the remote twin of `engine::apply_plan`.
+pub fn apply_plan_remote(
+	ops: &mut dyn Ops,
+	source: &Path,
+	root: &str,
+	plan: &engine::ChangeSet,
+	decisions: &engine::Decisions,
+) -> Result<SyncReport, String> {
+	let mut report = SyncReport {
+		copied: 0,
+		skipped: plan.unchanged,
+		deleted: 0,
+	};
+	ops.mkdir_p(root)?;
+	create_source_dirs_remote(ops, source, root)?;
+	for rel in &plan.added {
+		let local = source.join(rel);
+		ops.upload(&local, &join_remote(root, &rel_of(rel)), local_mtime_secs(&local))?;
+		report.copied += 1;
+	}
+	for rel in &plan.changed {
+		let local = source.join(rel);
+		match decisions.action_for(rel) {
+			engine::ChangedAction::Overwrite => {
+				ops.upload(&local, &join_remote(root, &rel_of(rel)), local_mtime_secs(&local))?;
+				report.copied += 1;
+			}
+			engine::ChangedAction::Rename => {
+				let target = renamed_target_remote(ops, root, rel);
+				ops.upload(&local, &join_remote(root, &target), local_mtime_secs(&local))?;
+				report.copied += 1;
+			}
+			engine::ChangedAction::Skip => {
+				report.skipped += 1;
+			}
+		}
+	}
+	if decisions.apply_deletions {
+		for rel in &plan.deleted {
+			let target = join_remote(root, &rel_of(rel));
+			if ops.list(&target).is_ok() {
+				delete_tree(ops, &target, &mut report)?;
+			} else if ops.file_info(&target).is_some() {
+				ops.delete_file(&target)?;
+				report.deleted += 1;
+			}
+		}
+	}
+	Ok(report)
+}
+
+/// Mirrors `source` into the remote `root`: copies new and changed files,
+/// then deletes remote entries that no longer exist in the source.
+pub fn sync_tree_remote(
+	ops: &mut dyn Ops,
+	source: &Path,
+	root: &str,
+) -> Result<SyncReport, String> {
+	let plan = plan_tree_remote(ops, source, root)?;
+	apply_plan_remote(ops, source, root, &plan, &engine::Decisions::default())
+}
+
+/// One open remote connection, for the worker's preview flow: plan a
+/// source, wait for the user's decision, then apply it, all over the
+/// same connection.
+pub struct RemoteSession {
+	ops: Box<dyn Ops>,
+	config: Config,
+}
+
+/// Connects for a preview session. `Ok(None)` = local destination.
+pub fn connect_session(config: &Config) -> Result<Option<RemoteSession>, String> {
+	Ok(connect(config)?.map(|ops| RemoteSession {
+		ops,
+		config: config.clone(),
+	}))
+}
+
+impl RemoteSession {
+	/// The remote root and plan for one source; writes nothing.
+	pub fn plan(
+		&mut self,
+		source: &Path,
+	) -> Result<(String, engine::ChangeSet), String> {
+		let root = remote_root(&self.config, source)?;
+		let plan = plan_tree_remote(&mut *self.ops, source, &root)?;
+		Ok((root, plan))
+	}
+
+	/// Applies a plan under the user's decisions.
+	pub fn apply(
+		&mut self,
+		source: &Path,
+		root: &str,
+		plan: &engine::ChangeSet,
+		decisions: &engine::Decisions,
+	) -> Result<SyncReport, String> {
+		apply_plan_remote(&mut *self.ops, source, root, plan, decisions)
+	}
 }
 
 fn delete_tree(ops: &mut dyn Ops, dir: &str, report: &mut SyncReport) -> Result<(), String> {
@@ -695,5 +872,219 @@ mod tests {
 		config.sources = vec![one.clone(), two.clone()];
 		assert_eq!(remote_root(&config, &one).unwrap(), "/backup/Docs");
 		assert_eq!(remote_root(&config, &two).unwrap(), "/backup/Docs (2)");
+	}
+
+	/// In-memory `Ops`: an SFTP-shaped server (sizes and mtimes).
+	/// `hide_mtime` makes it answer like FTP, which reports sizes only.
+	#[derive(Default)]
+	struct FakeOps {
+		files: std::collections::HashMap<String, (u64, Option<u64>)>,
+		dirs: HashSet<String>,
+		hide_mtime: bool,
+	}
+
+	impl FakeOps {
+		fn new() -> FakeOps {
+			FakeOps::default()
+		}
+	}
+
+	impl Ops for FakeOps {
+		fn mkdir_p(&mut self, dir: &str) -> Result<(), String> {
+			let mut current = String::new();
+			for part in dir.split('/').filter(|p| !p.is_empty()) {
+				current.push('/');
+				current.push_str(part);
+				self.dirs.insert(current.clone());
+			}
+			Ok(())
+		}
+
+		fn file_info(&mut self, path: &str) -> Option<(u64, Option<u64>)> {
+			self.files.get(path).map(|(size, mtime)| {
+				(*size, if self.hide_mtime { None } else { *mtime })
+			})
+		}
+
+		fn upload(&mut self, local: &Path, remote: &str, mtime_secs: u64) -> Result<(), String> {
+			let len = std::fs::metadata(local).map(|m| m.len()).unwrap_or(0);
+			if let Some((parent, _)) = remote.rsplit_once('/') {
+				self.mkdir_p(parent)?;
+			}
+			self.files.insert(remote.to_string(), (len, Some(mtime_secs)));
+			Ok(())
+		}
+
+		fn list(&mut self, dir: &str) -> Result<Vec<String>, String> {
+			let dir = dir.trim_end_matches('/');
+			if !self.dirs.contains(dir) {
+				return Err(format!("Could not list {dir}"));
+			}
+			let prefix = format!("{dir}/");
+			let mut names: Vec<String> = Vec::new();
+			for key in self.dirs.iter().chain(self.files.keys()) {
+				if let Some(rest) = key.strip_prefix(&prefix)
+					&& !rest.contains('/')
+				{
+					names.push(rest.to_string());
+				}
+			}
+			names.sort();
+			names.dedup();
+			Ok(names)
+		}
+
+		fn delete_file(&mut self, path: &str) -> Result<(), String> {
+			self.files
+				.remove(path)
+				.map(|_| ())
+				.ok_or_else(|| format!("Could not delete {path}"))
+		}
+
+		fn delete_dir(&mut self, path: &str) -> Result<(), String> {
+			if self.dirs.remove(path.trim_end_matches('/')) {
+				Ok(())
+			} else {
+				Err(format!("Could not delete folder {path}"))
+			}
+		}
+	}
+
+	fn scratch(name: &str) -> PathBuf {
+		let dir = std::env::temp_dir().join(format!("blindback-test-{}-{name}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).expect("scratch");
+		dir
+	}
+
+	fn put(path: &Path, text: &str) {
+		if let Some(parent) = path.parent() {
+			std::fs::create_dir_all(parent).expect("parent");
+		}
+		std::fs::write(path, text).expect("write");
+	}
+
+	/// A source synced to a fake server, then one file added, one
+	/// changed, one deleted. The remote root is "/backup/Docs".
+	fn seeded_remote(name: &str) -> (PathBuf, PathBuf, FakeOps) {
+		let base = scratch(name);
+		let src = base.join("Docs");
+		put(&src.join("same.txt"), "same");
+		put(&src.join("edit.txt"), "before");
+		put(&src.join("sub").join("gone.txt"), "gone");
+		let mut ops = FakeOps::new();
+		sync_tree_remote(&mut ops, &src, "/backup/Docs").expect("seed sync");
+		put(&src.join("new.txt"), "new");
+		put(&src.join("edit.txt"), "after, edited");
+		std::fs::remove_file(src.join("sub").join("gone.txt")).expect("delete source");
+		(base, src, ops)
+	}
+
+	#[test]
+	fn remote_plan_classifies_and_writes_nothing() {
+		let (base, src, mut ops) = seeded_remote("rplan");
+		let plan = plan_tree_remote(&mut ops, &src, "/backup/Docs").expect("plan");
+		assert_eq!(plan.added, vec![PathBuf::from("new.txt")]);
+		assert_eq!(plan.changed, vec![PathBuf::from("edit.txt")]);
+		assert_eq!(plan.deleted, vec![PathBuf::from("sub").join("gone.txt")]);
+		assert_eq!(plan.unchanged, 1);
+		assert!(ops.file_info("/backup/Docs/new.txt").is_none(), "plan must not upload");
+		assert_eq!(
+			ops.file_info("/backup/Docs/edit.txt").unwrap().0,
+			6,
+			"plan must not overwrite"
+		);
+		assert!(
+			ops.file_info("/backup/Docs/sub/gone.txt").is_some(),
+			"plan must not delete"
+		);
+		let _ = std::fs::remove_dir_all(&base);
+	}
+
+	#[test]
+	fn remote_apply_honours_rename_and_deletion_decisions() {
+		let (base, src, mut ops) = seeded_remote("rapply");
+		let plan = plan_tree_remote(&mut ops, &src, "/backup/Docs").expect("plan");
+		let decisions = engine::Decisions {
+			changed: vec![(PathBuf::from("edit.txt"), engine::ChangedAction::Rename)],
+			apply_deletions: false,
+		};
+		let report = apply_plan_remote(&mut ops, &src, "/backup/Docs", &plan, &decisions)
+			.expect("apply");
+		assert_eq!(report.copied, 2, "the added file and the renamed copy");
+		assert_eq!(report.deleted, 0, "deletions were kept");
+		assert_eq!(ops.file_info("/backup/Docs/edit.txt").unwrap().0, 6);
+		assert_eq!(ops.file_info("/backup/Docs/edit (2).txt").unwrap().0, 13);
+		assert!(
+			ops.file_info("/backup/Docs/sub/gone.txt").is_some(),
+			"kept deletion stays"
+		);
+		let plan = plan_tree_remote(&mut ops, &src, "/backup/Docs").expect("replan");
+		apply_plan_remote(
+			&mut ops,
+			&src,
+			"/backup/Docs",
+			&plan,
+			&engine::Decisions::default(),
+		)
+		.expect("apply mirror");
+		assert!(ops.file_info("/backup/Docs/sub/gone.txt").is_none());
+		assert_eq!(ops.file_info("/backup/Docs/edit.txt").unwrap().0, 13);
+		let _ = std::fs::remove_dir_all(&base);
+	}
+
+	#[test]
+	fn remote_apply_skip_leaves_the_backup_copy() {
+		let (base, src, mut ops) = seeded_remote("rskip");
+		let plan = plan_tree_remote(&mut ops, &src, "/backup/Docs").expect("plan");
+		let decisions = engine::Decisions {
+			changed: vec![(PathBuf::from("edit.txt"), engine::ChangedAction::Skip)],
+			apply_deletions: true,
+		};
+		let report = apply_plan_remote(&mut ops, &src, "/backup/Docs", &plan, &decisions)
+			.expect("apply");
+		assert_eq!(report.copied, 1, "only the added file copies");
+		assert_eq!(report.skipped, 2, "unchanged plus the skipped change");
+		assert_eq!(ops.file_info("/backup/Docs/edit.txt").unwrap().0, 6);
+		let _ = std::fs::remove_dir_all(&base);
+	}
+
+	#[test]
+	fn remote_plan_without_mtimes_compares_sizes_only() {
+		let base = scratch("rftp");
+		let src = base.join("Docs");
+		put(&src.join("a.txt"), "one");
+		let mut ops = FakeOps::new();
+		sync_tree_remote(&mut ops, &src, "/backup/Docs").expect("seed sync");
+		ops.hide_mtime = true;
+		put(&src.join("a.txt"), "two");
+		let plan = plan_tree_remote(&mut ops, &src, "/backup/Docs").expect("plan");
+		assert!(
+			plan.is_empty(),
+			"size-only comparison sees no change, like the FTP sync itself"
+		);
+		put(&src.join("a.txt"), "two, longer");
+		let plan = plan_tree_remote(&mut ops, &src, "/backup/Docs").expect("plan");
+		assert_eq!(plan.changed, vec![PathBuf::from("a.txt")]);
+		let _ = std::fs::remove_dir_all(&base);
+	}
+
+	#[test]
+	fn remote_sync_mirrors_then_skips_then_deletes() {
+		let base = scratch("rmirror");
+		let src = base.join("Docs");
+		put(&src.join("a.txt"), "one");
+		put(&src.join("sub").join("b.txt"), "two");
+		let mut ops = FakeOps::new();
+		let first = sync_tree_remote(&mut ops, &src, "/backup/Docs").expect("first sync");
+		assert_eq!(first.copied, 2);
+		let second = sync_tree_remote(&mut ops, &src, "/backup/Docs").expect("second sync");
+		assert_eq!(second.copied, 0, "unchanged files are skipped");
+		assert_eq!(second.skipped, 2);
+		std::fs::remove_file(src.join("a.txt")).expect("delete source");
+		let third = sync_tree_remote(&mut ops, &src, "/backup/Docs").expect("third sync");
+		assert_eq!(third.deleted, 1);
+		assert!(ops.file_info("/backup/Docs/a.txt").is_none(), "delete propagated");
+		let _ = std::fs::remove_dir_all(&base);
 	}
 }

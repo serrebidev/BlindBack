@@ -38,7 +38,7 @@ watching still copies changes as they happen. For a changed file you can overwri
 rename so both copies are kept, or skip it, and 'Use this for all changed files' remembers the answer \
 in the 'When a file has changed' setting. Deletions in the preview can be deleted or kept in the backup, \
 and the 'When the preview lists deletions' setting remembers that answer too. \
-The preview covers local destinations; remote destinations back up as before.\n\n\
+The preview covers local and remote destinations alike.\n\n\
 A delete or rename in a source folder does the same in the backup.";
 
 // --- Speech -------------------------------------------------------------

@@ -71,19 +71,87 @@ fn dest_for(config: &Config, source: &Path) -> PathBuf {
 	engine::dest_root(&config.destination, source, &config.sources)
 }
 
+/// Sends one source's plan to the UI and waits for its decision, still
+/// watching for a stop. Returns the decisions to apply, or `None` when
+/// the preview was cancelled (or the UI went away); `halted` is true
+/// when a stop ended the wait, so the caller returns at once.
+fn ask_decision(
+	source: &Path,
+	plan: &engine::ChangeSet,
+	report_tx: &SyncSender<Report>,
+	stop_rx: &Receiver<()>,
+) -> (Option<engine::Decisions>, bool) {
+	let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel::<Option<engine::Decisions>>(1);
+	let _ = report_tx.send(Report::PlanReady {
+		source_name: engine::root_name(source),
+		plan: plan.clone(),
+		reply: reply_tx,
+	});
+	loop {
+		match reply_rx.recv_timeout(Duration::from_millis(250)) {
+			Ok(decision) => return (decision, false),
+			Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+				if stopped(stop_rx) {
+					return (None, true);
+				}
+			}
+			Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return (None, false),
+		}
+	}
+}
+
+fn say_cancelled(source: &Path, report_tx: &SyncSender<Report>) {
+	let _ = report_tx.send(Report::Said(format!(
+		"Backup preview cancelled for {}. Nothing was copied for it.",
+		engine::root_name(source)
+	)));
+}
+
 /// One full incremental pass over every source. Returns the first error.
-/// With the preview on, a local pass plans each source first and waits
-/// for the UI's decision; nothing is written before the user answers.
-/// Remote destinations have no preview and sync as before.
+/// With the preview on, a pass plans each source first and waits for
+/// the UI's decision; nothing is written before the user answers. The
+/// preview covers local and remote destinations alike; without it,
+/// both sync as before.
 fn full_sync(
 	config: &Config,
 	report_tx: &SyncSender<Report>,
 	stop_rx: &Receiver<()>,
 ) -> (usize, Option<String>) {
-	match crate::remote::full_sync_remote(config) {
-		Ok(Some(result)) => return result,
-		Ok(None) => {}
-		Err(e) => return (0, Some(e)),
+	if crate::remote::is_remote(config) {
+		if !config.preview_before_sync {
+			return match crate::remote::full_sync_remote(config) {
+				Ok(Some(result)) => result,
+				Ok(None) => (0, None),
+				Err(e) => (0, Some(e)),
+			};
+		}
+		let mut session = match crate::remote::connect_session(config) {
+			Ok(Some(session)) => session,
+			Ok(None) => return (0, None),
+			Err(e) => return (0, Some(e)),
+		};
+		let mut copied = 0usize;
+		for source in &config.sources {
+			let (root, plan) = match session.plan(source) {
+				Ok(pair) => pair,
+				Err(e) => return (copied, Some(e)),
+			};
+			if plan.is_empty() {
+				continue;
+			}
+			let (decision, halted) = ask_decision(source, &plan, report_tx, stop_rx);
+			if halted {
+				return (copied, None);
+			}
+			match decision {
+				Some(decisions) => match session.apply(source, &root, &plan, &decisions) {
+					Ok(rep) => copied += rep.copied,
+					Err(e) => return (copied, Some(e)),
+				},
+				None => say_cancelled(source, report_tx),
+			}
+		}
+		return (copied, None);
 	}
 	let mut copied = 0usize;
 	for source in &config.sources {
@@ -102,35 +170,16 @@ fn full_sync(
 		if plan.is_empty() {
 			continue;
 		}
-		let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel::<Option<engine::Decisions>>(1);
-		let _ = report_tx.send(Report::PlanReady {
-			source_name: engine::root_name(source),
-			plan: plan.clone(),
-			reply: reply_tx,
-		});
-		// Wait for the decision, still watching for a stop.
-		let decision = loop {
-			match reply_rx.recv_timeout(Duration::from_millis(250)) {
-				Ok(decision) => break Some(decision),
-				Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-					if stopped(stop_rx) {
-						return (copied, None);
-					}
-				}
-				Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break None,
-			}
-		};
+		let (decision, halted) = ask_decision(source, &plan, report_tx, stop_rx);
+		if halted {
+			return (copied, None);
+		}
 		match decision {
-			Some(Some(decisions)) => match engine::apply_plan(source, &dst, &plan, &decisions) {
+			Some(decisions) => match engine::apply_plan(source, &dst, &plan, &decisions) {
 				Ok(rep) => copied += rep.copied,
 				Err(e) => return (copied, Some(e)),
 			},
-			_ => {
-				let _ = report_tx.send(Report::Said(format!(
-					"Backup preview cancelled for {}. Nothing was copied for it.",
-					engine::root_name(source)
-				)));
-			}
+			None => say_cancelled(source, report_tx),
 		}
 	}
 	(copied, None)

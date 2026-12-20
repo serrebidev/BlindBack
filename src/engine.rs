@@ -58,7 +58,7 @@ impl Default for Decisions {
 }
 
 impl Decisions {
-	fn action_for(&self, rel: &Path) -> ChangedAction {
+	pub fn action_for(&self, rel: &Path) -> ChangedAction {
 		self.changed
 			.iter()
 			.find(|(path, _)| path == rel)

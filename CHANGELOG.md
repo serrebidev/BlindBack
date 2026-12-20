@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1
+
+- "Start automatically at login" works in the Microsoft Store copy. Windows ignored the entry that copy made, so BlindBack never started. If you turn BlindBack off in Windows Settings, Apps, Startup, turn it on again there.
+
 ## 0.3.0
 
 Remote destinations over SSH and FTP, with key and password login.

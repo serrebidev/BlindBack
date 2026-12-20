@@ -1,6 +1,6 @@
 [package]
 name = "blindback"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 license = "MIT"
 description = "Accessible immediate folder backup to one destination"
@@ -17,6 +17,9 @@ notify = "*"
 ssh2 = { version = "*", features = ["vendored-openssl", "openssl-on-win32"] }
 serde = { version = "*", features = ["derive"] }
 serde_json = "*"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "*", features = ["ApplicationModel"] }
 
 [target.'cfg(windows)'.build-dependencies]
 embed-manifest = "*"

@@ -528,6 +528,11 @@ impl App {
 /// Register or remove the start-at-login entry for this executable.
 /// The entry launches with --minimized when start-to-tray is on.
 fn apply_autostart(config: &Config) -> Result<(), String> {
+	#[cfg(windows)]
+	if crate::store::store_install() {
+		// The settings file already says whether to start minimized.
+		return crate::store::set_autostart(config.autostart);
+	}
 	let exe = std::env::current_exe().map_err(|e| e.to_string())?;
 	let args: &[&str] = if config.start_minimized {
 		&["--minimized"]

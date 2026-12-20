@@ -4,6 +4,8 @@
 mod config;
 mod engine;
 mod remote;
+#[cfg(windows)]
+mod store;
 mod ui;
 mod watch;
 

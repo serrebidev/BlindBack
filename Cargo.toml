@@ -18,6 +18,12 @@ ssh2 = { version = "*", features = ["vendored-openssl", "openssl-on-win32"] }
 serde = { version = "*", features = ["derive"] }
 serde_json = "*"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# The Linux tray icon is a StatusNotifierItem (see src/linux_tray.rs):
+# panels expose wx's GtkStatusIcon to screen readers as a nameless icon
+# with no action, so it cannot be opened from the keyboard there.
+ksni = { version = "*", features = ["blocking"] }
+
 [target.'cfg(windows)'.dependencies]
 windows = { version = "*", features = ["ApplicationModel"] }
 

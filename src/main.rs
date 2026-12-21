@@ -3,6 +3,8 @@
 
 mod config;
 mod engine;
+#[cfg(target_os = "linux")]
+mod linux_tray;
 mod remote;
 #[cfg(windows)]
 mod store;

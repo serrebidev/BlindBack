@@ -508,6 +508,21 @@ impl App {
 
 	/// Timer work: drain worker reports, say what was held for focus.
 	fn poll(&mut self) {
+		#[cfg(target_os = "linux")]
+		if let Some(tray) = &self.tray {
+			for command in tray.take_commands() {
+				focus_returning();
+				match command {
+					crate::linux_tray::TrayCommand::Open => {
+						self.frame.show(true);
+						self.frame.raise();
+						self.frame.set_focus();
+					}
+					crate::linux_tray::TrayCommand::Toggle => self.toggle_watch(),
+					crate::linux_tray::TrayCommand::Exit => self.exit(),
+				}
+			}
+		}
 		self.flush_speech();
 		while let Ok(report) = self.report_rx.try_recv() {
 			match report {
@@ -682,7 +697,7 @@ impl App {
 		let _ = self.apply_edited_settings();
 		self.save();
 		if let Some(tray) = &self.tray {
-			tray.icon.remove_icon();
+			tray.remove();
 		}
 		let frame = self.frame;
 		frame.close(true);
@@ -1021,25 +1036,67 @@ enum TrayAction {
 }
 
 pub struct Tray {
-	icon: TaskBarIcon,
-	// Kept alive here; wx holds the pointer and replaces it on rebuild.
-	#[allow(dead_code)]
-	menu: RefCell<Menu>,
-	ids: Rc<RefCell<Vec<(Id, TrayAction)>>>,
+	backend: Backend,
+}
+
+enum Backend {
+	Wx {
+		icon: TaskBarIcon,
+		// Kept alive here; wx holds the pointer and replaces it on rebuild.
+		#[allow(dead_code)]
+		menu: RefCell<Menu>,
+		ids: Rc<RefCell<Vec<(Id, TrayAction)>>>,
+	},
+	/// Linux: a StatusNotifierItem, because panels show wx's GtkStatusIcon
+	/// to screen readers as a nameless icon with no action (see linux_tray.rs).
+	#[cfg(target_os = "linux")]
+	Sni {
+		handle: ksni::blocking::Handle<crate::linux_tray::Inner>,
+		commands: Receiver<crate::linux_tray::TrayCommand>,
+	},
 }
 
 impl Tray {
+	fn remove(&self) {
+		match &self.backend {
+			Backend::Wx { icon, .. } => {
+				icon.remove_icon();
+			}
+			#[cfg(target_os = "linux")]
+			Backend::Sni { handle, .. } => {
+				let _ = handle.shutdown();
+			}
+		}
+	}
+
+	/// Linux tray requests queued since the last poll.
+	#[cfg(target_os = "linux")]
+	fn take_commands(&self) -> Vec<crate::linux_tray::TrayCommand> {
+		match &self.backend {
+			Backend::Sni { commands, .. } => commands.try_iter().collect(),
+			Backend::Wx { .. } => Vec::new(),
+		}
+	}
+
 	fn rebuild(&self, app: &App) {
-		let mut ids = self.ids.borrow_mut();
+		#[cfg(target_os = "linux")]
+		if let Backend::Sni { handle, .. } = &self.backend {
+			handle.update(|tray| tray.running = app.watcher_running());
+			return;
+		}
+		let Backend::Wx { icon, menu, ids } = &self.backend else {
+			return;
+		};
+		let mut ids = ids.borrow_mut();
 		ids.clear();
-		let menu = Menu::builder().build();
+		let new_menu = Menu::builder().build();
 		let mut add_item = |label: &str, action: TrayAction, sep_before: bool| {
 			if sep_before {
-				menu.append_separator();
+				new_menu.append_separator();
 			}
 			let id = ID_HIGHEST + 7000 + ids.len() as Id;
 			ids.push((id, action));
-			menu.append(id, label, "", ItemKind::Normal);
+			new_menu.append(id, label, "", ItemKind::Normal);
 		};
 		add_item("&Open BlindBack", TrayAction::Open, false);
 		if app.watcher_running() {
@@ -1049,9 +1106,9 @@ impl Tray {
 		}
 		add_item("E&xit", TrayAction::Exit, true);
 		drop(ids);
-		let mut menu = menu;
-		self.icon.set_popup_menu(&mut menu);
-		*self.menu.borrow_mut() = menu;
+		let mut new_menu = new_menu;
+		icon.set_popup_menu(&mut new_menu);
+		*menu.borrow_mut() = new_menu;
 	}
 }
 
@@ -1062,35 +1119,49 @@ fn raise(app: &Rc<RefCell<App>>) {
 	a.frame.set_focus();
 }
 
+/// Linux first choice: a StatusNotifierItem (see linux_tray.rs).
+/// wx's GtkStatusIcon is a nameless XEmbed plug to a screen reader
+/// there, so Enter and the context menu cannot open it; when an
+/// SNI host is running, it replaces the wx icon instead of doubling it.
+#[cfg(target_os = "linux")]
+fn install_sni(app: &Rc<RefCell<App>>) -> Option<Tray> {
+	let running = app.borrow().watcher_running();
+	let tray = crate::linux_tray::spawn(running)?;
+	Some(Tray {
+		backend: Backend::Sni {
+			handle: tray.handle,
+			commands: tray.commands,
+		},
+	})
+}
+
 pub fn install_tray(app: &Rc<RefCell<App>>) -> Option<Tray> {
+	#[cfg(target_os = "linux")]
+	if let Some(tray) = install_sni(app) {
+		return Some(tray);
+	}
 	let bundle = BitmapBundle::from_svg_data(ICON_SVG, Size::new(16, 16))?;
 	let icon = TaskBarIcon::builder()
 		.with_icon_bundle(bundle)
 		.with_tooltip(APP_NAME)
 		.build();
 	let ids: Rc<RefCell<Vec<(Id, TrayAction)>>> = Rc::new(RefCell::new(Vec::new()));
-	let tray = Tray {
-		icon,
-		menu: RefCell::new(Menu::builder().build()),
-		ids: ids.clone(),
-	};
-	tray.rebuild(&app.borrow());
 
 	#[cfg(target_os = "windows")]
 	{
 		let a = app.clone();
-		tray.icon.on_left_up(move |_| raise(&a));
+		icon.on_left_up(move |_| raise(&a));
 		let a = app.clone();
-		tray.icon.on_left_double_click(move |_| raise(&a));
+		icon.on_left_double_click(move |_| raise(&a));
 	}
 	#[cfg(target_os = "linux")]
 	{
 		let a = app.clone();
-		tray.icon.on_left_down(move |_| raise(&a));
+		icon.on_left_down(move |_| raise(&a));
 	}
 	{
 		let (a, ids) = (app.clone(), ids.clone());
-		tray.icon.on_menu(move |e| {
+		icon.on_menu(move |e| {
 			focus_returning();
 			let id = e.get_id();
 			let action = ids
@@ -1106,6 +1177,14 @@ pub fn install_tray(app: &Rc<RefCell<App>>) -> Option<Tray> {
 			}
 		});
 	}
+	let tray = Tray {
+		backend: Backend::Wx {
+			icon,
+			menu: RefCell::new(Menu::builder().build()),
+			ids,
+		},
+	};
+	tray.rebuild(&app.borrow());
 	Some(tray)
 }
 

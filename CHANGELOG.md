@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.1
+
+- Fix the Linux tray icon so it can be opened from the keyboard (Enter and the context menu now work, as with Telegram and Discord).
+
 ## 0.5.0
 
 The backup preview now covers remote destinations too.

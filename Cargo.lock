@@ -924,7 +924,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 [[package]]
 name = "live-region"
 version = "0.3.3"
-source = "git+https://github.com/trypsynth/live-region#c52170efb73cbb89a3db2a58131fece5695f4c6d"
+source = "git+https://github.com/trypsynth/live-region#bbff7403c8880ef4d4f4d9b3bac8f268ea041c40"
 dependencies = [
  "objc",
  "pkg-config",

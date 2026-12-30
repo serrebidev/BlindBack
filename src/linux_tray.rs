@@ -94,11 +94,11 @@ impl ksni::Tray for Inner {
         }
     }
 
-    fn activate(&mut self, _x: i32, _y: i32) {
+    fn activate(&mut self, _x: i32, _y: i32, _xdg_token: Option<String>) {
         let _ = self.commands.send(TrayCommand::Open);
     }
 
-    fn secondary_activate(&mut self, _x: i32, _y: i32) {
+    fn secondary_activate(&mut self, _x: i32, _y: i32, _xdg_token: Option<String>) {
         let _ = self.commands.send(TrayCommand::Open);
     }
 
@@ -110,7 +110,7 @@ impl ksni::Tray for Inner {
         ) -> ksni::MenuItem<Inner> {
             StandardItem {
                 label: label.into(),
-                activate: Box::new(move |tray: &mut Inner| {
+                activate: Box::new(move |tray: &mut Inner, _xdg_token| {
                     let _ = tray.commands.send(command);
                 }),
                 ..Default::default()
